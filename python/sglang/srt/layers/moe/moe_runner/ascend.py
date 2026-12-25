@@ -259,6 +259,12 @@ class AscendRunnerCore(MoeRunnerCore):
         Execute the MoE layer using NPU‑specific grouped matmul ops.
         """
         x = runner_input.hidden_states
+        if "npu_expert_cache" in running_state:
+            state = running_state["npu_expert_cache"]
+            out = self.config.layer._npu_expert_cache.forward(
+                x, state["topk_ids"], state["topk_weights"]
+            )
+            return AscendRunnerOutput(hidden_states=out)
         if "ascend_910a" in running_state:
             from sglang.srt.hardware_backend.npu.arch10_ops import moe_forward_910a
 
@@ -402,6 +408,17 @@ def pre_permute_standard_to_ascend(
 
     layer = _routing_layer(runner_config)
     hidden_states = dispatch_output.hidden_states
+    if getattr(layer, "_npu_expert_cache", None) is not None:
+        running_state["npu_expert_cache"] = {
+            "topk_ids": topk_output.topk_ids,
+            "topk_weights": topk_output.topk_weights,
+        }
+        return AscendRunnerInput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            expert_tokens=None,
+            group_list_type=1,
+        )
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
 
     if is_npu_arch10():
@@ -649,6 +666,9 @@ def post_permute_ascend_to_standard(
     """Weighted top-k sum of the grouped expert output back into ``[T, H]``."""
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
+    if "npu_expert_cache" in running_state:
+        running_state.pop("npu_expert_cache")
+        return StandardCombineInput(hidden_states=runner_output.hidden_states)
     if "ascend_910a" in running_state:
         running_state.pop("ascend_910a")
         return StandardCombineInput(hidden_states=runner_output.hidden_states)

@@ -1393,37 +1393,44 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             if layer.moe_runner_config.is_gated
             else intermediate_size_per_partition
         )
-        # Ascend 910A DDR->HBM Tiered Expert Cache: when total FP16 experts exceed
-        # 32 GB HBM2 (e.g. TP=2 / TP=1) or SGLANG_910A_EXPERT_CACHE_SLOTS is set,
-        # allocate backing expert weights directly in Pinned Host DDR so loading
-        # never OOMs and hot experts live in a per-layer HBM2 LRU/TinyLFU cache.
-        arch10_hbm_slots = 0
-        if _is_npu and params_dtype == torch.float16:
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
+        # Universal Ascend NPU DDR->HBM Tiered Expert Cache (950PR/950DT/910A):
+        # When enabled (SGLANG_NPU_EXPERT_CACHE_SLOTS / auto on 910A TP<=2),
+        # allocate backing expert weights in Pinned Host DDR so model load never
+        # OOMs and hot experts reside in a per-layer HBM Dual-EMA/TinyLFU cache.
+        npu_hbm_slots = 0
+        if _is_npu and params_dtype in (torch.float16, torch.bfloat16):
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                get_npu_expert_cache_slots,
+            )
 
-            if is_npu_arch10():
-                from sglang.srt.hardware_backend.npu.arch10_expert_cache import (
-                    get_910a_expert_cache_slots,
-                )
-
-                arch10_hbm_slots = get_910a_expert_cache_slots(
-                    num_experts=num_experts,
-                    hidden_size=hidden_size,
-                    inter_size=intermediate_size_per_partition,
-                    dtype_bytes=2,
-                )
-        layer._arch10_hbm_slots = arch10_hbm_slots
+            npu_hbm_slots = get_npu_expert_cache_slots(
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                inter_size=intermediate_size_per_partition,
+                dtype_bytes=2,
+            )
+        layer._npu_expert_cache_slots = npu_hbm_slots
+        layer._arch10_hbm_slots = npu_hbm_slots
 
         w13_weight_n, w13_weight_k = (w13_up_dim, hidden_size)
-        if arch10_hbm_slots > 0:
-            w13_weight_data = torch.empty(
-                num_experts,
-                w13_weight_n,
-                w13_weight_k,
-                dtype=params_dtype,
-                device="cpu",
-                pin_memory=True,
-            )
+        if npu_hbm_slots > 0:
+            try:
+                w13_weight_data = torch.empty(
+                    num_experts,
+                    w13_weight_n,
+                    w13_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            except Exception:
+                w13_weight_data = torch.empty(
+                    num_experts,
+                    w13_weight_n,
+                    w13_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                )
         elif pad_ld_for_xpu:
             w13_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w13_weight_n, w13_weight_k, params_dtype
@@ -1449,15 +1456,24 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             hidden_size,
             intermediate_size_per_partition,
         )
-        if arch10_hbm_slots > 0:
-            w2_weight_data = torch.empty(
-                num_experts,
-                w2_weight_n,
-                w2_weight_k,
-                dtype=params_dtype,
-                device="cpu",
-                pin_memory=True,
-            )
+        if npu_hbm_slots > 0:
+            try:
+                w2_weight_data = torch.empty(
+                    num_experts,
+                    w2_weight_n,
+                    w2_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            except Exception:
+                w2_weight_data = torch.empty(
+                    num_experts,
+                    w2_weight_n,
+                    w2_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                )
         elif pad_ld_for_xpu:
             w2_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w2_weight_n, w2_weight_k, params_dtype
@@ -1479,21 +1495,23 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if _is_npu and getattr(layer, "_arch10_hbm_slots", 0) > 0:
-            from sglang.srt.hardware_backend.npu.arch10_expert_cache import (
-                get_910a_expert_cache_controller,
+        if _is_npu and getattr(layer, "_npu_expert_cache_slots", 0) > 0:
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                get_npu_expert_cache_controller,
             )
 
-            ctrl = get_910a_expert_cache_controller()
+            ctrl = get_npu_expert_cache_controller()
             lid = getattr(layer, "layer_id", len(ctrl.layers))
             dev = torch.device("npu", torch.npu.current_device())
-            layer._arch10_expert_cache = ctrl.register_layer(
+            cache = ctrl.register_layer(
                 layer_id=lid,
                 host_w13=layer.w13_weight.data,
                 host_w2=layer.w2_weight.data,
-                hbm_slots=layer._arch10_hbm_slots,
+                hbm_slots=layer._npu_expert_cache_slots,
                 device=dev,
             )
+            layer._npu_expert_cache = cache
+            layer._arch10_expert_cache = cache
             return
 
         _should_use_aiter_moe = (
