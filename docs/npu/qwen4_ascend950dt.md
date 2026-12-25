@@ -39,11 +39,18 @@ export SGLANG_NPU_PLE_HBM_CACHE=1
 # High-concurrency / long-context mode (frees 22.5 GB HBM, unlocks bs=64+):
 export SGLANG_NPU_EXPERT_CACHE_SLOTS=160
 export SGLANG_NPU_EXPERT_PREFETCH=1
+export SGLANG_NPU_EXPERT_PREFETCH_HOPS=2
+# ACLGraph-friendly expert cache ('full' for 0-break peak ceiling, 'breakable' for 100% lossless):
+export SGLANG_NPU_EXPERT_ACLGRAPH_MODE=full
+# Optional offline co-activation prior seeding (ProAI Case 1) & WAIT admission control (ProAI Case 4):
+# export SGLANG_NPU_EXPERT_PROFILE_OUT=/path/to/prior_950dt.json
+# export SGLANG_NPU_EXPERT_PRIOR_PATH=/path/to/prior_950dt.json
+export SGLANG_NPU_WAIT_ADMISSION=1
 
 python3 -m sglang.launch_server \
   --model-path /path/to/Qwen4-35B-A3B \
   --device npu --attention-backend ascend \
   --trust-remote-code --mamba-ssm-dtype bfloat16 \
-  --ple-offload-embedding --disable-cuda-graph \
+  --ple-offload-embedding \
   --mem-fraction-static 0.88 --max-running-requests 64
 ```

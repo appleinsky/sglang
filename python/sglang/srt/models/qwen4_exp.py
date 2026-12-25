@@ -2264,6 +2264,14 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if _is_npu:
+            # 2-Hop cross-layer expert prefetch armed at Attention entry (L -> L+1, L+2)
+            # so PCIe Gen5 DMA overlaps both Attention and FFN across 2 layers.
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                arm_npu_lookahead_prefetch,
+            )
+
+            arm_npu_lookahead_prefetch(self.layer_id, hidden_states)
         if captured is not None:
             captured.capture(hidden_states)
         return hidden_states
@@ -2272,12 +2280,6 @@ class Qwen4ExpLayerExtensionMixin:
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
-                arm_npu_lookahead_prefetch,
-            )
-
-            arm_npu_lookahead_prefetch(self.layer_id + 1, hidden_states)
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1

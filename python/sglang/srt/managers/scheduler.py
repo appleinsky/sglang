@@ -4762,6 +4762,50 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        # ProAI Case 4 (WAIT Steady-State Admission Control) for NPU Hybrid Mamba + Expert Cache:
+        # Dynamically throttle single-step Prefill admission based on BOTH remaining Mamba slots
+        # and live sliding-window expert-cache miss rate so Decode batches never retract or thrash.
+        effective_max_prefill_bs = int(self.max_prefill_bs)
+        if (
+            os.environ.get("SGLANG_NPU_WAIT_ADMISSION", "0") == "1"
+            and running_bs > 0
+            and self.chunked_req is None
+        ):
+            mamba_ratio_limit = float(
+                os.environ.get("SGLANG_NPU_WAIT_MAMBA_RATIO", "0.75")
+            )
+            miss_thr = float(os.environ.get("SGLANG_NPU_WAIT_MISS_THR", "0.05"))
+            wait_cap = int(os.environ.get("SGLANG_NPU_WAIT_PREFILL_CAP", "4"))
+
+            # Constraint 1: Mamba state pool steady-state headroom (real active occupancy)
+            mamba_usage = 0.0
+            try:
+                observer = getattr(self, "pool_stats_observer", None)
+                if observer is not None:
+                    pstats = observer.get_pool_stats()
+                    if pstats.mamba_usage is not None:
+                        mamba_usage = float(pstats.mamba_usage)
+            except Exception:
+                mamba_usage = 0.0
+            if mamba_usage >= mamba_ratio_limit:
+                # Yield this pass to let in-flight Decode requests advance & free Mamba slots
+                return None, running_batch
+            if mamba_usage >= mamba_ratio_limit * 0.75:
+                effective_max_prefill_bs = min(effective_max_prefill_bs, wait_cap)
+
+            # Constraint 2: Live DDR->HBM expert-cache miss-rate (churn) guard
+            try:
+                from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                    get_npu_expert_cache_controller,
+                )
+
+                ctrl = get_npu_expert_cache_controller()
+                if ctrl.active and ctrl.recent_miss_rate() > miss_thr:
+                    effective_max_prefill_bs = min(effective_max_prefill_bs, 2)
+                    chunked_prefill_size = min(chunked_prefill_size, 512)
+            except Exception:
+                pass
+
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4772,7 +4816,7 @@ class Scheduler(
             chunked_prefill_size,
             num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=int(self.max_prefill_bs),
+            max_prefill_bs=effective_max_prefill_bs,
             max_running_requests=self.max_running_requests,
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,

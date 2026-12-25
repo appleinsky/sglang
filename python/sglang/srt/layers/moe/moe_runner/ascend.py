@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -408,6 +409,17 @@ def pre_permute_standard_to_ascend(
 
     layer = _routing_layer(runner_config)
     hidden_states = dispatch_output.hidden_states
+    if os.environ.get("SGLANG_NPU_EXPERT_PROFILE_OUT") and getattr(
+        layer, "_npu_expert_cache", None
+    ) is None:
+        from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+            record_npu_expert_profile,
+        )
+
+        if not torch.npu.is_current_stream_capturing():
+            record_npu_expert_profile(
+                getattr(layer, "layer_id", -1), topk_output.topk_ids
+            )
     if getattr(layer, "_npu_expert_cache", None) is not None:
         running_state["npu_expert_cache"] = {
             "topk_ids": topk_output.topk_ids,
