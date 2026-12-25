@@ -24,7 +24,6 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.prompt_padding import (
     pad_masked_prompt_kwargs,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
-from sglang.multimodal_gen.runtime.loader.weights import hub as hf_diffusers_utils
 from sglang.multimodal_gen.runtime.models.dits.anima import AnimaRotaryEmbedding
 from sglang.multimodal_gen.runtime.models.encoders.qwen3 import Qwen3Attention
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
@@ -34,13 +33,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     AnimaTextConditioningStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
+from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
 
 
 def test_registry_recognizes_official_and_local_anima(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _, *, revision=None: {"_class_name": "AnimaModularPipeline"},
+        lambda _: {"_class_name": "AnimaModularPipeline"},
     )
     get_model_info.cache_clear()
     for model in ("circlestone-labs/Anima-Base-v1.0-Diffusers", "/models/custom-anima"):
@@ -163,8 +163,7 @@ def test_latents_and_conditioning_preserve_sample_batch():
     assert value is latents and not sharded
 
 
-@pytest.mark.parametrize("revision", [None, "v1"])
-def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch, revision):
+def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch):
     index = {
         "_class_name": "AnimaModularPipeline",
         "_blocks_class_name": "AnimaAutoBlocks",
@@ -188,21 +187,16 @@ def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch, re
     assert hf_diffusers_utils._verify_diffusers_model_complete(str(tmp_path))
     calls = []
 
-    def download(repo_id, filename, *, revision=None):
-        calls.append((filename, revision))
+    def download(repo_id, filename):
+        calls.append(filename)
         if filename != "modular_model_index.json":
             raise hf_diffusers_utils.EntryNotFoundError("not found")
         return str(path)
 
     monkeypatch.setattr(hf_diffusers_utils, "hf_hub_download", download)
-    remote = hf_diffusers_utils.maybe_download_model_index(
-        "test/anima", revision=revision
-    )
+    remote = hf_diffusers_utils.maybe_download_model_index("test/anima")
     assert remote["transformer"] == config["transformer"]
-    assert calls[-2:] == [
-        ("model_index.json", revision),
-        ("modular_model_index.json", revision),
-    ]
+    assert calls[-2:] == ["model_index.json", "modular_model_index.json"]
     (tmp_path / "model_index.json").write_text(
         json.dumps(
             {
@@ -230,7 +224,7 @@ def test_modular_index_works_from_offline_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_diffusers_utils, "hf_hub_download", offline)
     monkeypatch.setattr(
         "huggingface_hub.try_to_load_from_cache",
-        lambda repo_id, filename, *, revision=None: (
+        lambda repo_id, filename: (
             str(path) if filename == "modular_model_index.json" else None
         ),
     )
@@ -313,7 +307,7 @@ def test_diffusers_backend_keeps_requested_size():
 def test_warmup_resolution_aligns_to_the_patch_grid():
     server_args = _size_server_args(AnimaPipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
         return_value=AnimaSamplingParams(),
     ):
         reqs = build_warmup_reqs(

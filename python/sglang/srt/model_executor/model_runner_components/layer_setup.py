@@ -23,9 +23,6 @@ def _get_loop_num(hf_config: Any) -> int:
 
 
 def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
-    """``layer_model`` (the module owning ``layers``) may define
-    ``get_attention_layers()``, returning one attention module (or None) per
-    layer, in place of the attribute-path lookup of attention modules."""
     attention_layers: list[Any] = []
     moe_layers: list[Any] = []
     moe_fusions: list[Any] = []
@@ -40,20 +37,10 @@ def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
     layers = layer_model.layers
     if isinstance(layers, nn.ModuleDict):
         layers = layers.values()
-    model_attention_layers = None
-    if hasattr(layer_model, "get_attention_layers"):
-        model_attention_layers = list(layer_model.get_attention_layers())
-        if len(model_attention_layers) != len(layers):
-            raise ValueError(
-                f"get_attention_layers() returned {len(model_attention_layers)} "
-                f"entries for {len(layers)} layers"
-            )
-    for i, layer in enumerate(layers):
+    for layer in layers:
         attn_layer = None
         mha_companion_layer = None
-        if model_attention_layers is not None:
-            attn_layer = model_attention_layers[i]
-        elif hasattr(layer, "self_attn"):
+        if hasattr(layer, "self_attn"):
             if hasattr(layer.self_attn, "attn"):
                 attn_layer = layer.self_attn.attn
             elif hasattr(layer.self_attn, "attn_mqa"):
@@ -254,13 +241,14 @@ def _compute_model_num_layers(
             model_config.num_attention_layers,
         )
     )
-    if model_config.hf_config.architectures[0] in (
-        "MiMoV2MTP",
-        "Step3p5MTP",
-        "Step5MTP",
-        "InklingForConditionalGenerationMTP",
+    if model_config.hf_config.architectures[0] == "MiMoV2MTP":
+        model_num_layers = 1
+    elif model_config.hf_config.architectures[0] == "Step3p5MTP":
+        model_num_layers = 1
+    elif (
+        model_config.hf_config.architectures[0] == "InklingForConditionalGenerationMTP"
     ):
-        return 1
+        model_num_layers = 1
     return model_num_layers
 
 

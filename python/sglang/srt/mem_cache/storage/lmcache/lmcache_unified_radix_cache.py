@@ -11,7 +11,6 @@ import logging
 from array import array
 from typing import TYPE_CHECKING, Any, Optional
 
-import msgspec
 import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheExternalFlow,
@@ -21,7 +20,6 @@ from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
 )
 
-from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -37,12 +35,11 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
-    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
@@ -50,8 +47,6 @@ logger = logging.getLogger(__name__)
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
-
-    supports_media_prefix = False
 
     def __init__(
         self,
@@ -126,7 +121,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         elif flow is not None and flow.load is not None and params.cow_mamba:
             # Re-arm Mamba COW from the retrieved checkpoint on retry.
             self._arm_external_mamba_cow(flow, req, take_slot=not params.defer_cow_slot)
-            params = dataclasses.replace(params, cow_mamba=False)
+            params = MatchPrefixParams(key=params.key, cow_mamba=False, req=req)
         result = super().match_prefix(params)
         if req is None:
             return result
@@ -191,10 +186,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
-        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
-        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
-        assert not media_identity.boundaries
         del last_hash, prefix_keys, storage_hit_end, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:
@@ -211,7 +203,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
-            request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
@@ -220,9 +211,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             req_id,
             token_ids,
             local_hit_tokens=min(len(local_tokens), len(key)),
-            cache_salt=self.lmcache_connector.build_cache_salt(
-                cache_salt, _unescape_causal_extra_key(extra_key)
-            ),
+            cache_salt=self.lmcache_connector.build_cache_salt(cache_salt, extra_key),
         )
         self._external_flows[req_id] = LMCacheExternalFlow(
             key=key,
@@ -279,8 +268,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             self._abandon_attempt(req.cache_request_handle)
 
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
-        if req.bidir_prefix_len >= 0:
-            up_to = min(up_to, req.bidir_prefix_len)
         self._publish_external_loaded_prefix(req, token_ids_len=up_to)
         super().checkpoint(req, up_to=up_to, **kwargs)
         self._retire_loaded_flow(req.rid)
@@ -890,10 +877,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow.prefix_published = True
 
     def _submit_store(self, req: Req, token_ids: list[int]) -> None:
-        key = RadixKey.from_req(
-            req,
+        key = RadixKey(
             token_ids,
+            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
+            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         aligned_len = (
             len(key)
@@ -987,7 +975,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 ),
                 device_indices_start=store_start,
                 cache_salt=self.lmcache_connector.build_cache_salt(
-                    req.cache_salt, _unescape_causal_extra_key(req.extra_key)
+                    req.cache_salt, req.extra_key
                 ),
             )
         except Exception:

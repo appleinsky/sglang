@@ -17,7 +17,6 @@ TOOL_CALL_PARSER_NAMES = [
     "deepseekv4",
     "deepseekv41",
     "dots",
-    "ergo",
     "ernie55",
     "glm",
     "glm47",
@@ -42,7 +41,6 @@ TOOL_CALL_PARSER_NAMES = [
     "spark25",
     "step3",
     "step3p5",
-    "step5",
     "minimax-m2",
     "minimax-m3",
     "nanbeige",
@@ -59,5 +57,4 @@ TOOL_CALL_PARSER_NAMES = [
     "iquest_q1",
     "response_template",
     "xing4_0",
-    "zyphra_xml",
 ]

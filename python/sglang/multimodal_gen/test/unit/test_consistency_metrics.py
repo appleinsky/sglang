@@ -33,23 +33,6 @@ def _disable_remote_official_gt_case_map(monkeypatch):
     _set_official_gt_outputs(monkeypatch, {})
 
 
-def _image_thresholds() -> ConsistencyThresholds:
-    return ConsistencyThresholds(
-        clip_threshold=0.92,
-        ssim_threshold=0.95,
-        psnr_threshold=28.0,
-        mean_abs_diff_threshold=8.0,
-    )
-
-
-def _mock_clip_embedding(monkeypatch):
-    monkeypatch.setattr(
-        test_utils,
-        "compute_clip_embedding",
-        lambda image: np.array([1.0, 0.0], dtype=np.float32),
-    )
-
-
 def test_consistency_gt_urls_are_pinned_to_ci_data_revision():
     # GT must be pinned to an immutable commit (not a moving branch) so results are
     # reproducible and the per-URL download cache invalidates on regeneration.
@@ -516,7 +499,11 @@ def test_pixel_metrics_detect_different_image():
 def test_compare_with_gt_passes_for_identical_image(monkeypatch):
     gt_image = _solid_image(128)
 
-    _mock_clip_embedding(monkeypatch)
+    monkeypatch.setattr(
+        test_utils,
+        "compute_clip_embedding",
+        lambda image: np.array([1.0, 0.0], dtype=np.float32),
+    )
 
     result = compare_with_gt(
         output_frames=[gt_image.copy()],
@@ -524,7 +511,12 @@ def test_compare_with_gt_passes_for_identical_image(monkeypatch):
             images=[gt_image.copy()],
             embeddings=[np.array([1.0, 0.0], dtype=np.float32)],
         ),
-        thresholds=_image_thresholds(),
+        thresholds=ConsistencyThresholds(
+            clip_threshold=0.92,
+            ssim_threshold=0.95,
+            psnr_threshold=28.0,
+            mean_abs_diff_threshold=8.0,
+        ),
         case_id="unit_image_pass",
     )
 
@@ -540,7 +532,11 @@ def test_compare_with_gt_uses_worst_frame_for_video(monkeypatch):
     gt_frame_1 = _solid_image(128)
     bad_frame = _solid_image(0)
 
-    _mock_clip_embedding(monkeypatch)
+    monkeypatch.setattr(
+        test_utils,
+        "compute_clip_embedding",
+        lambda image: np.array([1.0, 0.0], dtype=np.float32),
+    )
 
     result = compare_with_gt(
         output_frames=[gt_frame_0.copy(), bad_frame],
@@ -551,7 +547,12 @@ def test_compare_with_gt_uses_worst_frame_for_video(monkeypatch):
                 np.array([1.0, 0.0], dtype=np.float32),
             ],
         ),
-        thresholds=_image_thresholds(),
+        thresholds=ConsistencyThresholds(
+            clip_threshold=0.92,
+            ssim_threshold=0.95,
+            psnr_threshold=28.0,
+            mean_abs_diff_threshold=8.0,
+        ),
         case_id="unit_video_fail",
     )
 
@@ -572,7 +573,11 @@ def test_save_consistency_failure_artifact(tmp_path, monkeypatch):
     gt_image = _solid_image(128)
     bad_image = _solid_image(0)
 
-    _mock_clip_embedding(monkeypatch)
+    monkeypatch.setattr(
+        test_utils,
+        "compute_clip_embedding",
+        lambda image: np.array([1.0, 0.0], dtype=np.float32),
+    )
 
     result = compare_with_gt(
         output_frames=[bad_image],
@@ -580,7 +585,12 @@ def test_save_consistency_failure_artifact(tmp_path, monkeypatch):
             images=[gt_image],
             embeddings=[np.array([1.0, 0.0], dtype=np.float32)],
         ),
-        thresholds=_image_thresholds(),
+        thresholds=ConsistencyThresholds(
+            clip_threshold=0.92,
+            ssim_threshold=0.95,
+            psnr_threshold=28.0,
+            mean_abs_diff_threshold=8.0,
+        ),
         case_id="unit_image_fail",
     )
 

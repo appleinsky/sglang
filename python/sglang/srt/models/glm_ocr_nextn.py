@@ -125,8 +125,6 @@ class GlmOcrModelNextN(nn.Module):
 
 
 class GlmOcrForConditionalGenerationNextN(GlmOcrForConditionalGeneration):
-    vision_weight_prefixes = ()
-
     def __init__(
         self,
         config: PretrainedConfig,
@@ -136,7 +134,6 @@ class GlmOcrForConditionalGenerationNextN(GlmOcrForConditionalGeneration):
         nn.Module.__init__(self)
         self.config = config
         self.quant_config = quant_config
-        self.visual = None
         _, rope_scaling = get_rope_config(config)
         self.is_mrope_enabled = "mrope_section" in (rope_scaling or {})
         self.model = GlmOcrModelNextN(

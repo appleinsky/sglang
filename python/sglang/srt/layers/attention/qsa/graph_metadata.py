@@ -1,4 +1,4 @@
-"""Device kernels for QSA graph replay metadata.
+"""GPU builders for QSA CUDA-graph replay metadata.
 
 Compressed addressing is pure arithmetic over the page-aligned full-KV cache:
 a group's compressed slot is any of its raw slots floor-divided by the compress ratio,
@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["bs", "num_tokens", "num_padding"])
 def _qsa_graph_layout_kernel(
     # Request-level inputs.
     seq_lens_ptr,  # [bs] base lengths
@@ -39,7 +39,7 @@ def _qsa_graph_layout_kernel(
         # Tail program: dummy rows for the static capacity past the real layout.
         row_start = 0
         for j in range(real_reqs):
-            row_start += tl.load(extend_lens_ptr + j)
+            row_start += tl.load(extend_lens_ptr + j).to(tl.int32)
         for row in range(row_start, num_tokens):
             tl.store(row_seq_lens_ptr + row, 1)
             tl.store(row_prefix_lens_ptr + row, 0)
@@ -51,7 +51,7 @@ def _qsa_graph_layout_kernel(
     eff = 0
     offset = 0
     for j in range(bs):
-        e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j), 0)
+        e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j).to(tl.int32), 0)
         offset += tl.where(j < pid, e_j, 0)
         eff = tl.where(j == pid, e_j, eff)
     base = tl.load(seq_lens_ptr + pid).to(tl.int32)
@@ -66,7 +66,16 @@ def _qsa_graph_layout_kernel(
         tl.store(row_req_pool_ptr + row, req.to(tl.int32))
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_row_stride",
+        "max_pages",
+        "bs",
+        "num_padding",
+        "extend_len",
+        "seq_offset",
+    ]
+)
 def _qsa_graph_row_metadata_kernel(
     # Row layout buffers (filled by the layout kernel).
     row_seq_lens_ptr,
@@ -149,7 +158,7 @@ def _qsa_graph_row_metadata_kernel(
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
-    """Whether the device kernel can read this pool's paged layout."""
+    """Whether the device fast path can serve this pool/device pair."""
 
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
@@ -179,6 +188,7 @@ def launch_graph_metadata(
     row_seq_lens = metadata.sequence_lengths
     row_req_pool = metadata.row_req_pool_indices
     row_prefix_lens = indexer.graph_prefix_lengths
+    launch_kwargs = {} if seq_lens.device.type == "npu" else {"num_warps": 1}
 
     if mode == 2:
         _qsa_graph_layout_kernel[(bs + 1,)](
@@ -195,7 +205,7 @@ def launch_graph_metadata(
             bs,
             num_rows,
             num_padding,
-            num_warps=1,
+            **launch_kwargs,
         )
     _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
         row_seq_lens,
@@ -221,11 +231,11 @@ def launch_graph_metadata(
         extend_len=extend_len,
         seq_offset=seq_offset,
         MODE=mode,
-        num_warps=1,
+        **launch_kwargs,
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["row_stride", "bs", "num_padding"])
 def _qsa_draft_graph_metadata_kernel(
     buffers,
     seq_lens,
@@ -299,6 +309,42 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
     if bs == 0:
         return
+    launch_kwargs = {} if seq_lens.device.type == "npu" else {"num_warps": 1}
+    clamped_pad = max(0, min(int(num_padding or 0), bs))
+    try:
+        _triton_ver = tuple(int(x) for x in triton.__version__.split(".")[:2])
+    except Exception:
+        _triton_ver = (3, 6)
+    if _triton_ver < (3, 3):
+        grid = (bs, triton.cdiv(max_pages, 128))
+        for step, buf in enumerate(buffers):
+            _qsa_graph_row_metadata_kernel[grid](
+                buf[0],
+                buf[1],
+                buf[2],
+                buf[3],
+                buf[4],
+                buf[5],
+                buf[6],
+                buf[7],
+                req_to_token,
+                row_stride,
+                max_pages,
+                RATIO=ratio,
+                RING=ring,
+                FULL_PAGE=full_page,
+                PAGE_BLOCK=128,
+                seq_lens_ptr=seq_lens,
+                req_pool_ptr=req_pool_indices,
+                row_prefix_lens_ptr=buf[8],
+                bs=bs,
+                num_padding=clamped_pad,
+                extend_len=0,
+                seq_offset=step + 1,
+                MODE=0,
+                **launch_kwargs,
+            )
+        return
     _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
         buffers,
         seq_lens,
@@ -311,5 +357,5 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         ratio,
         ring,
         full_page,
-        num_warps=1,
+        **launch_kwargs,
     )

@@ -8,6 +8,7 @@ import wave
 
 import numpy as np
 from PIL import Image
+from torchcodec.decoders import VideoDecoder
 
 from .v2core import (
     ALIGN,
@@ -87,8 +88,6 @@ def conversation_tokens(conversations, tokenizer=None):
 
 
 def _make_video_decoder(video_bytes):
-    from torchcodec.decoders import VideoDecoder
-
     try:
         return VideoDecoder(
             video_bytes,

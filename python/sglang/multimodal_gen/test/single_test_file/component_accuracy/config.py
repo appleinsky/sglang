@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import Dict, Optional
 
-if TYPE_CHECKING:
-    from sglang.multimodal_gen.test.server.testcase_configs import DiffusionTestCase
+from sglang.multimodal_gen.test.server.testcase_configs import DiffusionTestCase
 
 
 class ComponentType(str, Enum):

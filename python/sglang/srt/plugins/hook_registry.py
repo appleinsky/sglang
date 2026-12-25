@@ -21,7 +21,6 @@ Usage:
     )
 """
 
-import contextlib
 import contextvars
 import functools
 import logging
@@ -29,9 +28,9 @@ import pkgutil
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable
 from enum import Enum
-from typing import ClassVar, NamedTuple
+from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +42,7 @@ class HookSource(NamedTuple):
     dist_name: str | None  # distribution name, e.g. "sglang_xpu_platform"
 
 
-# Set by load_plugins() around each plugin's func() call and by registering_as(),
-# read by register().
+# Set by load_plugins() around each plugin's func() call, read by register().
 _current_plugin_source: contextvars.ContextVar[HookSource | None] = (
     contextvars.ContextVar("_current_plugin_source", default=None)
 )
@@ -72,45 +70,15 @@ class HookRegistry:
     """
     Global registry for function/method/class hooks.
 
-    Thread safety: registration is single-threaded and happens before any
-    worker or model is built: during load_plugins(), or at the start of a model
-    process for hooks that depend on the server arguments. apply_hooks() runs
-    after each phase and skips targets it has already patched.
+    Thread safety: All registration should happen during load_plugins()
+    phase (single-threaded). apply_hooks() should be called once before the
+    engine starts serving requests.
     """
 
-    _hooks: ClassVar[dict[str, list[tuple[HookType, Callable, HookSource | None]]]] = (
-        defaultdict(list)
+    _hooks: dict[str, list[tuple[HookType, Callable, HookSource | None]]] = defaultdict(
+        list
     )
-    _patched: ClassVar[set[str]] = set()
-    # Number of hooks on a target when it was patched; later ones were registered too late.
-    _applied_count: ClassVar[dict[str, int]] = {}
-    _failed_targets: ClassVar[dict[str, BaseException]] = {}
-    # (target, index into _hooks[target]) of hooks registered with required=True.
-    _required: ClassVar[set[tuple[str, int]]] = set()
-
-    @classmethod
-    def applied_targets(cls) -> frozenset[str]:
-        return frozenset(cls._patched)
-
-    @classmethod
-    def failed_targets(cls) -> dict[str, BaseException]:
-        return dict(cls._failed_targets)
-
-    @classmethod
-    def unapplied_hooks(
-        cls, required_plugins: Collection[str] = ()
-    ) -> dict[str, list[str]]:
-        """Return ``{target: [plugin_names]}`` for unapplied required or listed-plugin hooks."""
-        unapplied: dict[str, list[str]] = defaultdict(list)
-        for target, hooks in cls._hooks.items():
-            start = cls._applied_count.get(target, 0)
-            for index, (_, _, source) in enumerate(hooks[start:], start):
-                required = (target, index) in cls._required
-                if required or (source and source.plugin_name in required_plugins):
-                    unapplied[target].append(
-                        source.plugin_name if source else "unknown"
-                    )
-        return dict(unapplied)
+    _patched: set[str] = set()
 
     @classmethod
     def register(
@@ -120,7 +88,6 @@ class HookRegistry:
         hook_type: HookType = HookType.AFTER,
         *,
         source: HookSource | None = None,
-        required: bool = True,
     ):
         """
         Register a hook on a target function, method, or class.
@@ -136,13 +103,8 @@ class HookRegistry:
                 - REPLACE: fn(*args, **kwargs) -> result   (function replacement)
                            MyClass                         (class replacement)
             hook_type: Type of hook (default: AFTER).
-            source: Optional source info. If None, the source of the enclosing
-                ``registering_as()`` block, or the one ``load_plugins()`` sets.
-            required: If True (default), ``load_plugins()`` raises when this
-                hook is not applied even if its plugin is not in
-                ``SGLANG_REQUIRED_PLUGINS``. When False, a failure is only
-                logged unless the plugin is listed in
-                ``SGLANG_REQUIRED_PLUGINS``.
+            source: Optional source info. If None, auto-read from context var
+                set by ``load_plugins()``.
 
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
@@ -172,8 +134,6 @@ class HookRegistry:
                     new_name,
                     _format_source(resolved_source),
                 )
-        if required:
-            cls._required.add((target, len(cls._hooks[target])))
         cls._hooks[target].append((hook_type, hook, resolved_source))
         logger.debug(
             "Registered %s hook on %s [%s]",
@@ -187,8 +147,8 @@ class HookRegistry:
         """
         Apply all registered hooks to their target functions/classes.
 
-        This performs the actual monkey-patching. Called after each registration
-        phase and before the engine starts; targets already patched are skipped.
+        This performs the actual monkey-patching. Should be called once after
+        all plugins have been loaded and before the engine starts.
 
         Targets with class REPLACE hooks are applied first, so that
         subsequent method-level hooks (AROUND, BEFORE, AFTER) on child
@@ -198,21 +158,11 @@ class HookRegistry:
         sorted_items = sorted(cls._hooks.items(), key=cls._target_sort_key)
         for target, hooks in sorted_items:
             if target in cls._patched:
-                # A target patched outside apply_hooks() has no count; count its hooks now.
-                late = len(hooks) - cls._applied_count.setdefault(target, len(hooks))
-                if late:
-                    cls._failed_targets[target] = RuntimeError(
-                        f"{late} hook(s) registered after {target} was already patched."
-                    )
-                    logger.warning("%s", cls._failed_targets[target])
                 continue
             try:
                 cls._apply_target(target, hooks)
                 cls._patched.add(target)
-                cls._applied_count[target] = len(hooks)
-                cls._failed_targets.pop(target, None)
-            except Exception as e:
-                cls._failed_targets[target] = e
+            except Exception:
                 logger.exception("Failed to apply hooks to %s", target)
 
     @staticmethod
@@ -361,28 +311,10 @@ class HookRegistry:
         )
 
     @classmethod
-    @contextlib.contextmanager
-    def registering_as(cls, source: HookSource) -> Iterator[None]:
-        """Attribute the hooks registered inside the block to ``source``."""
-        token = _current_plugin_source.set(source)
-        try:
-            yield
-        finally:
-            _current_plugin_source.reset(token)
-
-    @classmethod
-    def hook_counts(cls) -> dict[str, int]:
-        """The number of hooks registered on each target."""
-        return {target: len(hooks) for target, hooks in cls._hooks.items()}
-
-    @classmethod
     def reset(cls):
         """Reset all hooks and patches. Primarily for testing."""
         cls._hooks.clear()
         cls._patched.clear()
-        cls._applied_count.clear()
-        cls._failed_targets.clear()
-        cls._required.clear()
 
 
 def _propagate_patch(original: object, wrapped: object, source_module: object) -> int:
@@ -463,7 +395,8 @@ def _wrap_fn(original_fn: Callable, hook: Callable, hook_type: HookType) -> Call
 
 
 def plugin_hook(
-    target: str, type: HookType = HookType.AFTER, *, required: bool = True
+    target: str,
+    type: HookType = HookType.AFTER,
 ) -> Callable:
     """Decorator that registers a function or class as a hook on *target*.
 
@@ -484,16 +417,12 @@ def plugin_hook(
         class MyScheduler(Scheduler):
             ...
 
-    By default (``required=True``), ``load_plugins()`` aborts startup if this
-    hook is not applied. Pass ``required=False`` to log hook apply failures
-    instead (unless the plugin is listed in ``SGLANG_REQUIRED_PLUGINS``).
-
     The decorated function/class is returned unchanged so it can still be
     used directly if needed.
     """
 
     def decorator(hook: Callable) -> Callable:
-        HookRegistry.register(target, hook, type, required=required)
+        HookRegistry.register(target, hook, type)
         return hook
 
     return decorator

@@ -24,8 +24,8 @@ class PoolEntry:
     device_pool: Any
     layer_mapper: Callable[[int], int | None]
     is_primary_index_anchor: bool = False
-    # host_evict_fn evicts n slots (shortfall, or need_size if free slots cannot fit);
-    # device_evict_fn takes allocation size n to make alloc(n) feasible.
+    # Reclaim callbacks receive the absolute allocation size n. The host
+    # callback evicts n slots; the device callback makes alloc(n) feasible.
     host_evict_fn: Callable[[int], Any] | None = None
     device_evict_fn: Callable[[int], Any] | None = None
     device_alloc_fn: Callable[[int], Any] | None = None
@@ -229,8 +229,7 @@ class HostPoolGroup:
         kwargs = {} if start_owner is None else {"start_owner": start_owner}
         indices = host_pool.alloc(need_size, **kwargs)
         if indices is None and reclaim is not None:
-            shortfall = need_size - host_pool.available_size()
-            reclaim(shortfall if shortfall > 0 else need_size)
+            reclaim(need_size)
             indices = host_pool.alloc(need_size, **kwargs)
         return indices
 
@@ -332,10 +331,6 @@ class HostPoolGroup:
     @property
     def kv_buffer(self):
         return self.anchor_entry.host_pool.kv_buffer
-
-    @property
-    def pin_memory(self) -> bool:
-        return self.anchor_entry.host_pool.pin_memory
 
     @property
     def v_buffer(self):

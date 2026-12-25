@@ -72,26 +72,25 @@ inline void bump_signal(tvm::ffi::TensorView seq, tvm::ffi::TensorView peer_flag
 }
 
 /// \brief Hold the issuing stream until every member's entry (this rank's
-/// excepted) of each row of the local int32 [rows, world] array at address
-/// `flags` reaches `target` (cyclic compare, so counters may wrap): one launch
-/// in place of a stream wait per peer, and unlike a stream wait it can give up.
+/// excepted) of the local int32 [world] array at address `flags` reaches
+/// `target` (cyclic compare, so counters may wrap): one launch in place of a
+/// stream wait per peer, and unlike a stream wait it can give up.
 /// A wait that expires stores `code + member` into `timed_out` unless an
 /// earlier one did; once `timed_out` is set, every wait gives up at once (the
 /// request fails at its end, so later waits would only add their budgets).
 __global__ void wait_peers_kernel(
-    int64_t flags, int* timed_out, int rows, int world, int rank, int target, int code, unsigned long long budget_ns) {
+    int64_t flags, int* timed_out, int world, int rank, int target, int code, unsigned long long budget_ns) {
   volatile int* expired = timed_out;
   if (*expired != 0) {
     return;
   }
   volatile int* arrived = reinterpret_cast<volatile int*>(flags);
   const unsigned long long start = now_ns();
-  for (int i = 0; i < rows * world; ++i) {
-    const int m = i % world;
+  for (int m = 0; m < world; ++m) {
     if (m == rank) {
       continue;
     }
-    while (static_cast<int>(static_cast<unsigned>(arrived[i]) - static_cast<unsigned>(target)) < 0) {
+    while (static_cast<int>(static_cast<unsigned>(arrived[m]) - static_cast<unsigned>(target)) < 0) {
       if (*expired != 0) {
         return;
       }
@@ -108,7 +107,6 @@ __global__ void wait_peers_kernel(
 inline void wait_peers(
     tvm::ffi::TensorView timed_out,
     int64_t flags,
-    int64_t rows,
     int64_t world,
     int64_t rank,
     int64_t target,
@@ -122,7 +120,6 @@ inline void wait_peers(
       wait_peers_kernel,
       flags,
       static_cast<int*>(timed_out.data_ptr()),
-      static_cast<int>(rows),
       static_cast<int>(world),
       static_cast<int>(rank),
       static_cast<int>(target),

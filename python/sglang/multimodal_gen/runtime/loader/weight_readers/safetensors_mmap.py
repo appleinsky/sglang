@@ -11,19 +11,16 @@ writable private mapping there turns every page it touches into anonymous
 memory at a fraction of the bandwidth (see readonly_safetensors).
 """
 
-from functools import partial
-from typing import Callable, ClassVar, Iterator, TypeVar
+from typing import Callable, ClassVar, Iterator
 
 import torch
-import torch.distributed as dist
-from safetensors import SafetensorError
 from safetensors.torch import safe_open
 from tqdm.auto import tqdm
 
 from sglang.multimodal_gen.runtime.loader.readonly_safetensors import (
     iter_safetensors_readonly,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
     host_copies_are_redundant,
 )
 
@@ -48,7 +45,6 @@ class SafetensorsMmapReader:
         key_filter: Callable[[str], bool] | None = None,
         clone_tensors: bool = True,
         show_progress: bool = True,
-        load_group: dist.ProcessGroup | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         for path in tqdm(
             files,
@@ -62,27 +58,8 @@ class SafetensorsMmapReader:
                         continue
                     yield name, tensor
                 continue
-            handle, move_to = on_device_or_cpu(
-                partial(safe_open, path, framework="pt"), device=device
-            )
-            with handle:
+            with safe_open(path, framework="pt", device=device) as handle:
                 for name in handle.keys():  # noqa: SIM118
                     if key_filter is not None and not key_filter(name):
                         continue
-                    tensor = handle.get_tensor(name)
-                    yield name, tensor if move_to is None else tensor.to(move_to)
-
-
-T = TypeVar("T")
-
-
-def on_device_or_cpu(load: Callable[..., T], *, device: str) -> tuple[T, str | None]:
-    """Load on ``device``, or on CPU if safetensors rejects it,
-    and return the device the result must still move to, or None."""
-    try:
-        return load(device=device), None
-    except SafetensorError:
-        if device == "cpu":
-            raise
-        # A genuine file error raises again from the CPU attempt.
-        return load(device="cpu"), device
+                    yield name, handle.get_tensor(name)

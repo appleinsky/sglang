@@ -47,10 +47,7 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_lens,
     update_local_kv_lens_for_dcp,
 )
-from sglang.srt.layers.dcp.metadata import (
-    DecodeContextParallelMetadata,
-    is_dsa_dcp_gathered_prefill,
-)
+from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
 
 # planner.py is not imported here: it imports model_executor.forward_context, and
 # this package init runs at module load for every importer of the DCP primitives.
@@ -58,7 +55,6 @@ from sglang.srt.layers.dcp.metadata import (
 
 __all__ = [
     "DecodeContextParallelMetadata",
-    "is_dsa_dcp_gathered_prefill",
     "dcp_a2a_lse_reduce",
     "dcp_push_combine_fits",
     "dcp_push_combine_reduce",

@@ -35,7 +35,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    get_local_expert_weights,
+    filter_moe_weight_param_global_expert,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -116,7 +116,6 @@ class Step3p5MoEMLP(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.layer_id = layer_id
 
@@ -170,7 +169,6 @@ class Step3p5MoEMLP(nn.Module):
             config.moe_num_experts,
             bias=False,
             quant_config=None,
-            params_dtype=torch.float32 if self.need_fp32_gate else None,
             prefix=add_prefix("gate", prefix),
         )
 
@@ -190,16 +188,23 @@ class Step3p5MoEMLP(nn.Module):
     ) -> torch.Tensor:
 
         if (
-            not self.moe_a2a_backend.is_deepep()
-            and not self.moe_a2a_backend.is_ascend_ops()
-            and not self.moe_a2a_backend.is_ascend_fuseep()
+            not get_moe_a2a_backend().is_deepep()
+            and not get_moe_a2a_backend().is_ascend_ops()
+            and not get_moe_a2a_backend().is_ascend_fuseep()
         ):
             return self.forward_normal(hidden_states, shared_output)
         else:
             return self.forward_deepep(hidden_states, forward_batch, shared_output)
 
     def get_moe_weights(self):
-        return get_local_expert_weights(self)
+        return [
+            x.data
+            for name, x in self.experts.named_parameters()
+            if name not in ["correction_bias"]
+            and filter_moe_weight_param_global_expert(
+                name, x, self.experts.num_local_experts
+            )
+        ]
 
     def forward_normal(
         self,
@@ -493,7 +498,6 @@ class Step3p5DecoderLayer(nn.Module):
                     or get_moe_a2a_backend().is_ascend_fuseep()
                     or get_moe_a2a_backend().is_flashinfer()
                     or get_moe_a2a_backend().is_flashinfer_megamoe()
-                    or get_moe_a2a_backend().is_mscclpp()
                     or should_use_flashinfer_cutlass_moe_fp4_allgather()
                     else {}
                 ),

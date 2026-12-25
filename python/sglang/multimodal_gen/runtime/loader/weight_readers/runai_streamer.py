@@ -4,7 +4,6 @@
 from typing import Callable, ClassVar, Iterator
 
 import torch
-import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -38,7 +37,6 @@ class RunaiStreamerReader:
         key_filter: Callable[[str], bool] | None = None,
         clone_tensors: bool = True,
         show_progress: bool = True,
-        load_group: dist.ProcessGroup | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         logger.info(
             "Loading safetensors with Run:ai Model Streamer to %s",

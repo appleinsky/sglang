@@ -19,19 +19,13 @@ def _channel_rmsnorm_finish_kernel(
     SPATIAL: tl.constexpr,
     SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
-    PROPAGATE_NAN: tl.constexpr,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < N
     channel = index // SPATIAL % CHANNELS
     norm_index = index // (CHANNELS * SPATIAL) * SPATIAL + index % SPATIAL
     value = tl.load(x_ptr + index, mask, 0).to(tl.float32)
-    norm = tl.load(norm_ptr + norm_index, mask, 1)
-    # Kandinsky's FP32 F.normalize propagates a NaN to the whole column.
-    nan_mode: tl.constexpr = (
-        tl.PropagateNan.ALL if PROPAGATE_NAN else tl.PropagateNan.NONE
-    )
-    norm = tl.maximum(norm, 1.0e-12, propagate_nan=nan_mode)
+    norm = tl.maximum(tl.load(norm_ptr + norm_index, mask, 1), 1.0e-12)
     weight = tl.load(weight_ptr + channel, mask, 0).to(tl.float32)
     # F.normalize divides in FP32, then the original module rounds both the
     # normalized activation and its scale multiply before applying gamma.
@@ -43,7 +37,7 @@ def _channel_rmsnorm_finish_kernel(
 
 def can_use_channel_rmsnorm(x, weight):
     return (
-        (x.is_cuda or x.is_xpu)
+        x.is_cuda
         and torch.version.hip is None
         and x.dtype in (torch.bfloat16, torch.float16)
         and x.ndim in (4, 5)
@@ -56,7 +50,7 @@ def can_use_channel_rmsnorm(x, weight):
     )
 
 
-def _fake_channel_rmsnorm(x, weight, scale, propagate_nan=False):
+def _fake_channel_rmsnorm(x, weight, scale):
     return torch.empty_like(x)
 
 
@@ -66,14 +60,13 @@ def _fake_channel_rmsnorm(x, weight, scale, propagate_nan=False):
     fake_impl=_fake_channel_rmsnorm,
 )
 def channel_rmsnorm_preserve_reduction(
-    x: torch.Tensor, weight: torch.Tensor, scale: float, propagate_nan: bool = False
+    x: torch.Tensor, weight: torch.Tensor, scale: float
 ) -> torch.Tensor:
     assert can_use_channel_rmsnorm(x, weight)
     # Keep F.normalize's input dtype, shape and native reduction dispatch.
     norm = x.float().norm(p=2, dim=1, keepdim=True)
     out = torch.empty_like(x)
-    device_module = torch.get_device_module(x.device.type)
-    with device_module.device(x.device):
+    with torch.cuda.device(x.device):
         _channel_rmsnorm_finish_kernel[(triton.cdiv(x.numel(), 512),)](
             x,
             norm,
@@ -84,7 +77,6 @@ def channel_rmsnorm_preserve_reduction(
             x.numel() // (x.shape[0] * x.shape[1]),
             scale,
             512,
-            propagate_nan,
             enable_fp_fusion=False,
         )
     return out

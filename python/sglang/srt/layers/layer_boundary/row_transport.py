@@ -37,11 +37,10 @@ class RowTransport(msgspec.Struct, frozen=True):
     ``bind(input, batch, context, rows, overlapped_rows)`` returns an invocation
     with ``input`` and ``scope()``. The boundary checks its selected rows,
     prepares its output, completes owed work and runs its return move.
-    A variant whose rows are None runs the stage's own rows and exit, with no
-    invocation. Facts retain row contracts only.
+    Facts retain row contracts only.
     """
 
-    rows: Mapping[BatchVariant, Optional[TransportRows]]
+    rows: Mapping[BatchVariant, TransportRows]
     bind: Optional[Callable] = None
     overlapped_rows: Optional[Mapping[BatchVariant, TransportRows]] = None
 

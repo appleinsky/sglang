@@ -1,7 +1,6 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
-#include "workspace.h"
 
 namespace {
 
@@ -505,10 +504,8 @@ at::Tensor int8_scaled_mm_with_quant(
   TORCH_CHECK(mat2.scalar_type() == at::kChar, "int8_scaled_mm_with_quant: expect mat2 to be int8.");
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "int8_scaled_mm_with_quant: expect scales to be float32.");
 
-  cpu::Workspace ws;
-  const size_t off_aq = ws.reserve<uint8_t>(M * K);
-  const size_t off_as = ws.reserve<float>(M);
-  ws.allocate();
+  const int64_t buffer_size = M * K + M * sizeof(float);
+  auto buffer = at::empty({buffer_size}, mat1.options().dtype(at::kByte));
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
   const bool has_bias = bias.has_value();
@@ -519,8 +516,8 @@ at::Tensor int8_scaled_mm_with_quant(
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "int8_scaled_mm_with_quant_kernel_impl", [&] {
-    uint8_t* __restrict__ Aq_data = ws.ptr<uint8_t>(off_aq);
-    float* __restrict__ As_data = ws.ptr<float>(off_as);
+    uint8_t* __restrict__ Aq_data = buffer.data_ptr<uint8_t>();
+    float* __restrict__ As_data = (float*)((void*)(Aq_data + M * K));
     const scalar_t* __restrict__ A_data = mat1.data_ptr<scalar_t>();
 
     at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {

@@ -299,11 +299,10 @@ class Ideogram4ProgressiveDenoisingStage(
         neg_indicator = new_indicator[:, max_text_tokens:]
         neg_attn_mask = neg_segment_ids > 0
 
-        neg_llm_features = ctx.extra["ideogram4_neg_llm_features"]
-        if neg_llm_features is not None:
-            neg_llm_features = neg_llm_features.new_zeros(
-                batch_size, num_image_tokens, neg_llm_features.shape[-1]
-            )
+        llm_dim = ctx.extra["ideogram4_neg_llm_features"].shape[-1]
+        neg_llm_features = ctx.extra["ideogram4_neg_llm_features"].new_zeros(
+            batch_size, num_image_tokens, llm_dim
+        )
 
         # Update batch.extra["ideogram4"] in-place.
         data["position_ids"] = new_position_ids

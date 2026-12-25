@@ -17,50 +17,9 @@
         "act_family": "materialized",
         "finalize_family": "materialized",
         "gate_up_overlap": "gate_up_a_b",
-        "down_overlap": "down_a_b",
-        "route_builder": "beside_base"
+        "down_overlap": "down_a_b"
       },
       "tiles": [
-        {
-          "max_rank": 32,
-          "sites": {
-            "b_activation": {
-              "BLOCK_SIZE_K": 32,
-              "BLOCK_SIZE_W": 64,
-              "GROUP_SIZE_M": 8,
-              "num_stages": 2,
-              "num_warps": 4
-            },
-            "down_a": {
-              "BLOCK_SIZE_K": 128,
-              "BLOCK_SIZE_N": 16,
-              "num_stages": 2,
-              "num_warps": 8
-            },
-            "down_b": {
-              "BLOCK_SIZE_K": 16,
-              "BLOCK_SIZE_N": 128,
-              "GROUP_SIZE_M": 1,
-              "num_stages": 2,
-              "num_warps": 4
-            },
-            "gate_up_a": {
-              "BLOCK_SIZE_K": 256,
-              "BLOCK_SIZE_N": 32,
-              "GROUP_SIZE_M": 8,
-              "num_stages": 3,
-              "num_warps": 4
-            },
-            "gate_up_b": {
-              "BLOCK_SIZE_K": 32,
-              "BLOCK_SIZE_N": 128,
-              "GROUP_SIZE_M": 8,
-              "num_stages": 2,
-              "num_warps": 4
-            },
-            "routing_block_size": 16
-          }
-        },
         {
           "sites": {
             "b_activation": {
@@ -142,7 +101,7 @@
               "num_warps": 4
             },
             "gate_up_a": {
-              "BLOCK_SIZE_K": 256,
+              "BLOCK_SIZE_K": 128,
               "BLOCK_SIZE_N": 32,
               "GROUP_SIZE_M": 8,
               "num_stages": 2,
@@ -231,7 +190,7 @@
         "finalize_family": "shared_one_pass",
         "gate_up_overlap": "gate_up_a_b",
         "down_overlap": "down_a",
-        "route_builder": "beside_base"
+        "route_builder": "parallel_shared_outer"
       },
       "tiles": [
         {
@@ -306,7 +265,7 @@
             },
             "down_a": {
               "BLOCK_SIZE_K": 128,
-              "BLOCK_SIZE_N": 16,
+              "BLOCK_SIZE_N": 64,
               "GROUP_SIZE_M": 8,
               "num_stages": 3,
               "num_warps": 4
@@ -320,7 +279,7 @@
               "num_warps": 4
             },
             "gate_up_a": {
-              "BLOCK_SIZE_K": 256,
+              "BLOCK_SIZE_K": 64,
               "BLOCK_SIZE_N": 64,
               "GROUP_SIZE_M": 8,
               "num_stages": 3,

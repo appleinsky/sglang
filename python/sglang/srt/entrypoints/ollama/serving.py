@@ -5,12 +5,12 @@ This module provides handlers that convert Ollama API requests to SGLang's
 internal format and return Ollama-compatible responses.
 """
 
-import sys
 import time
 from datetime import datetime, timezone
 from typing import AsyncIterator, Union
 
-from fastapi import HTTPException, Request
+import orjson
+from fastapi import Request
 from fastapi.responses import StreamingResponse
 
 from sglang.srt.entrypoints.ollama.protocol import (
@@ -26,7 +26,6 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaTagsResponse,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.utils.json_response import dumps_json
 
 
 class OllamaServing:
@@ -77,23 +76,13 @@ class OllamaServing:
             {"role": msg.role, "content": msg.content} for msg in request.messages
         ]
 
-        tok = self.tokenizer_manager.tokenizer
-        ergo_mod = sys.modules.get("sglang.srt.tokenizer.ergo_tokenizer")
-        if ergo_mod is not None and isinstance(tok, ergo_mod.ErgoTokenizer):
-            from sglang.srt.entrypoints.openai.serving_ergo import encode_messages
-
-            sargs = getattr(self.tokenizer_manager, "server_args", None)
-            defaults = getattr(sargs, "default_chat_template_kwargs", None) or {}
-            t = request.think
-            thinking = defaults.get("thinking", True) if t is None else bool(t)
-            try:
-                prompt_ids = encode_messages(messages, tokenizer=tok, thinking=thinking)
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-        else:
-            prompt_ids = tok.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True, return_dict=False
-            )
+        # Apply chat template using tokenizer
+        prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=False,
+        )
 
         # Convert options to sampling params
         sampling_params = self._convert_options_to_sampling_params(request.options)
@@ -175,7 +164,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield dumps_json(response.model_dump()) + b"\n"
+                yield orjson.dumps(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),
@@ -205,7 +194,7 @@ class OllamaServing:
             if request.stream:
                 # Return streaming response with done=True
                 async def empty_stream() -> AsyncIterator[bytes]:
-                    yield dumps_json(empty_response.model_dump()) + b"\n"
+                    yield orjson.dumps(empty_response.model_dump()) + b"\n"
 
                 return StreamingResponse(
                     empty_stream(),
@@ -291,7 +280,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield dumps_json(response.model_dump()) + b"\n"
+                yield orjson.dumps(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),

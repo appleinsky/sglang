@@ -21,7 +21,6 @@ from sglang.kernels.jit.utils.common import (
     is_hip_runtime,
     is_musa_runtime,
     is_sail_runtime,
-    rocm_gcn_arch_name,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
@@ -175,51 +174,34 @@ def resolve_compile_arch(
     )
 
 
-def get_default_target_flags(
-    arch: CompileArch | None = None, *, with_device: bool = True
-) -> List[str]:
-    """Default compile flags for `arch`, defaulting to the detected local GPU.
-
-    On HIP, ``with_device=False`` (a module hipcc never compiles) skips the GPU
-    probe; otherwise a failed probe raises instead of guessing the FP8 format.
-    """
+def get_default_target_flags(arch: CompileArch | None = None) -> List[str]:
+    """Default compile flags for `arch`, defaulting to the detected local GPU."""
     if is_hip_runtime():
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
-        if with_device:
-            # Must match the --offload-arch that toolchain.target_flags emits.
-            if "gfx942" in rocm_gcn_arch_name():
+        # Detect FP8 type based on GPU architecture
+        try:
+            device = torch.cuda.current_device()
+            gcn_arch = torch.cuda.get_device_properties(device).gcnArchName
+            if "gfx942" in gcn_arch:
                 flags.append("-DHIP_FP8_TYPE_FNUZ=1")
             else:
                 flags.append("-DHIP_FP8_TYPE_E4M3=1")
+        except Exception:
+            flags.append("-DHIP_FP8_TYPE_E4M3=1")
         return flags
-    if is_musa_runtime():
+    else:
         if arch is None:
             arch = get_compile_arch()
         return [
             arch.jit_flag,
             "-std=c++20",
             "-O3",
-            "-DUSE_MUSA=1",
-        ]
-    else:
-        if arch is None:
-            arch = get_compile_arch()
-        flags = [
-            arch.jit_flag,
-            "-std=c++20",
-            "-O3",
             "--expt-relaxed-constexpr",
         ]
-        if is_sail_runtime():
-            flags.append("-DUSE_SAIL=1")
-        return flags
 
 
 @cache_once
 def is_arch_support_pdl() -> bool:
-    # SAIL devices report CUDA capabilities but do not implement PDL.
-    if is_sail_runtime():
-        return False
     return current_arch().supports_pdl
 
 

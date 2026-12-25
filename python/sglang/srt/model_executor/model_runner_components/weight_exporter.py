@@ -47,11 +47,6 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
-        if any(
-            getattr(param, "_sglang_host_mapped", False)
-            for param in self.get_model().parameters()
-        ):
-            return False, "Engram host_uva cannot seed a remote instance."
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
             logger.error(reason)
@@ -131,16 +126,9 @@ class WeightExporter:
         na = NetworkAddress(master_address, group_port)
         message = ""
         try:
-            model = self.get_model()
-            prepare_send = getattr(
-                model, "prepare_remote_instance_nccl_send_tensor", None
-            )
-            for name, weights in model.named_parameters():
-                send_tensor = (
-                    prepare_send(name, weights) if prepare_send is not None else weights
-                )
+            for _, weights in self.get_model().named_parameters():
                 torch.distributed.broadcast(
-                    send_tensor,
+                    weights,
                     src=0,
                     group=send_group,
                 )

@@ -10,9 +10,7 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
-    async_scheduler_client,
-)
+from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter()
@@ -24,19 +22,6 @@ def _failed_scheduler_reply(response):
         {"success": False, "message": response.error or "Unknown status"},
         status_code=500,
     )
-
-
-async def _forward_weight_command(req):
-    try:
-        response = await async_scheduler_client.forward(req)
-    except Exception as e:
-        return orjson_response({"success": False, "message": str(e)}, status_code=500)
-
-    if response.output is None:
-        return _failed_scheduler_reply(response)
-
-    result = response.output
-    return orjson_response(result, status_code=200 if result["success"] else 400)
 
 
 @router.post("/update_weights_from_disk")
@@ -56,7 +41,22 @@ async def update_weights_from_disk(request: Request):
         target_modules=body.get("target_modules"),
     )
 
-    return await _forward_weight_command(req)
+    try:
+        response = await async_scheduler_client.forward(req)
+    except Exception as e:
+        return orjson_response(
+            {"success": False, "message": str(e)},
+            status_code=500,
+        )
+
+    if response.output is None:
+        return _failed_scheduler_reply(response)
+
+    result = response.output
+    return orjson_response(
+        result,
+        status_code=200 if result["success"] else 400,
+    )
 
 
 @router.post("/update_weights_from_tensor")
@@ -80,7 +80,22 @@ async def update_weights_from_tensor(request: Request):
         lora_rank=body.get("lora_rank"),
     )
 
-    return await _forward_weight_command(req)
+    try:
+        response = await async_scheduler_client.forward(req)
+    except Exception as e:
+        return orjson_response(
+            {"success": False, "message": str(e)},
+            status_code=500,
+        )
+
+    if response.output is None:
+        return _failed_scheduler_reply(response)
+
+    result = response.output
+    return orjson_response(
+        result,
+        status_code=200 if result["success"] else 400,
+    )
 
 
 @router.post("/update_weights_from_tensor_checker")
@@ -156,10 +171,34 @@ async def get_weights_checksum(request: Request):
 @router.post("/release_memory_occupation")
 async def release_memory_occupation():
     """Release GPU memory occupation (sleep the engine)."""
-    return await _forward_weight_command(ReleaseMemoryOccupationReqInput())
+    try:
+        response = await async_scheduler_client.forward(
+            ReleaseMemoryOccupationReqInput()
+        )
+    except Exception as e:
+        return orjson_response({"success": False, "message": str(e)}, status_code=500)
+
+    if response.output is None:
+        return _failed_scheduler_reply(response)
+
+    payload = response.output
+    success = bool(payload["success"])
+    return orjson_response(payload, status_code=200 if success else 400)
 
 
 @router.post("/resume_memory_occupation")
 async def resume_memory_occupation():
     """Resume GPU memory occupation (wake the engine)."""
-    return await _forward_weight_command(ResumeMemoryOccupationReqInput())
+    try:
+        response = await async_scheduler_client.forward(
+            ResumeMemoryOccupationReqInput()
+        )
+    except Exception as e:
+        return orjson_response({"success": False, "message": str(e)}, status_code=500)
+
+    if response.output is None:
+        return _failed_scheduler_reply(response)
+
+    payload = response.output
+    success = bool(payload["success"])
+    return orjson_response(payload, status_code=200 if success else 400)

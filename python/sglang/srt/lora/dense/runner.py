@@ -93,8 +93,11 @@ class DenseLoraRunner:
         is_prefill_graph: bool = False,
     ) -> None:
         """Bind the token-to-adapter metadata for this batch."""
+        self.reset()
         self.phase = phase
-        self.bind_token_slots(token_slots, num_tokens)
+        self.num_tokens = num_tokens
+        self._token_slots = token_slots
+        self.token_slots = token_slots[:num_tokens]
         self.lora_ranks = lora_ranks
         self.scalings = scalings
         # Target verify uses prefill plans inside a decode graph.
@@ -102,19 +105,14 @@ class DenseLoraRunner:
             graph_mode=graph_mode, is_prefill_graph=is_prefill_graph
         )
 
-    def bind_token_slots(self, token_slots: torch.Tensor, num_tokens: int) -> None:
-        """Change row order within a forward, keeping the current workspace mode."""
-        self.reset_routes()
-        self._token_slots = token_slots
-        self.num_tokens = num_tokens
-        self.token_slots = token_slots[:num_tokens]
-
     def set_num_tokens(self, num_tokens: int) -> None:
         """Use the forward's input shape, including graph padding."""
         if not 0 <= num_tokens <= self._token_slots.numel():
             raise ValueError("dense LoRA input exceeds its token-to-adapter buffer")
         if num_tokens != self.num_tokens:
-            self.bind_token_slots(self._token_slots, num_tokens)
+            self.reset_routes()
+            self.num_tokens = num_tokens
+            self.token_slots = self._token_slots[:num_tokens]
 
     def plan_for(
         self,
@@ -218,7 +216,6 @@ class DenseLoraRunner:
         plan: DensePlan,
         lora_ranks: torch.Tensor | None = None,
         windowed: bool = False,
-        consumer: torch.cuda.Stream | None = None,
     ) -> Bridge:
         """Shrink into a bridge of width ``stack * rank_max`` (see ``Bridge``).
 
@@ -228,11 +225,6 @@ class DenseLoraRunner:
         """
         num_tokens = x.shape[0]
         slots, n_max, k = a.shape
-        # A side stream can also run inline projections. Keep its bridge
-        # separate until the caller's expand has consumed it.
-        name = "dense:bridge"
-        if consumer is not None:
-            name += f":{consumer.cuda_stream}"
         # A caller with max-rank-spaced, zero-filled slots (the MoE-layout
         # pool buffers) passes constant ranks; the batch's ranks otherwise.
         ranks = lora_ranks if lora_ranks is not None else self.lora_ranks
@@ -241,7 +233,7 @@ class DenseLoraRunner:
                 split_k = int(plan.a_tiles.get("SPLIT_K", 1))
                 mode = str(plan.a_tiles.get("SPLIT_MODE", "serial"))
                 bridge = self.workspace.tensor(
-                    name,
+                    "dense:bridge",
                     (num_tokens, n_max),
                     dtype=x.dtype,
                     device=x.device,
@@ -249,7 +241,7 @@ class DenseLoraRunner:
                 partial = counters = None
                 if split_k > 1:
                     partial = self.workspace.tensor(
-                        f"{name}_partial",
+                        "dense:bridge_partial",
                         (split_k, num_tokens, n_max),
                         dtype=torch.float32,
                         device=x.device,
@@ -291,7 +283,7 @@ class DenseLoraRunner:
                 return Bridge(bridge)
             case AFamily.PER_ROW:
                 bridge = self.workspace.tensor(
-                    name,
+                    "dense:bridge",
                     (num_tokens, n_max),
                     dtype=x.dtype,
                     device=x.device,
@@ -312,7 +304,7 @@ class DenseLoraRunner:
                         "the all-slots GEMM cannot window per rank block"
                     )
                 flat = self.workspace.tensor(
-                    f"{name}_all",
+                    "dense:bridge_all",
                     (num_tokens, slots * n_max),
                     dtype=x.dtype,
                     device=x.device,
@@ -403,7 +395,6 @@ class DenseLoraRunner:
         a_blocks: int | None = None,
         a_windowed: bool = False,
         a_fn: Callable[[], torch.Tensor] | None = None,
-        delta_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Add LoRA to ``base_fn()`` with the plan's overlap strategy.
 
@@ -415,7 +406,7 @@ class DenseLoraRunner:
         self.set_num_tokens(x.shape[0])
         stack = len(offsets) - 1 if a_blocks is None else a_blocks
 
-        def run_a(consumer=None) -> Bridge:
+        def run_a() -> Bridge:
             if a_fn is not None:
                 return Bridge(a_fn())  # the embedding shrink: one plain bridge
             return self.run_a(
@@ -425,7 +416,6 @@ class DenseLoraRunner:
                 plan=plan,
                 lora_ranks=lora_ranks,
                 windowed=a_windowed,
-                consumer=consumer,
             )
 
         def run_b(bridge: Bridge, out: torch.Tensor, add_inplace: bool) -> None:
@@ -448,7 +438,7 @@ class DenseLoraRunner:
                 "dense:delta",
                 (x.shape[0], out_end),
                 # Embedding inputs are integer token IDs, not activations.
-                dtype=delta_dtype or (b.dtype if a_fn is not None else x.dtype),
+                dtype=b.dtype if a_fn is not None else x.dtype,
                 device=x.device,
             )
             delta.zero_()
@@ -462,19 +452,14 @@ class DenseLoraRunner:
             return all_reduce(base) if all_reduce is not None else base
 
         if plan.overlap is Overlap.A:
-            caller = torch.cuda.current_stream(x.device) if x.is_cuda else None
             side_result: list[Bridge] = []
             base = self.workspace.run_parallel(
                 name="dense",
                 device=x.device,
                 compute=base_fn,
-                side=lambda: side_result.append(run_a(caller)),
-                current=caller,
+                side=lambda: side_result.append(run_a()),
             )
             bridge = side_result[0]
-            if caller is not None:
-                # Large eager bridges are transient allocations on the side stream.
-                bridge.tensor.record_stream(caller)
         else:
             base = base_fn()
             bridge = run_a()

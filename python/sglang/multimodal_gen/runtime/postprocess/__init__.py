@@ -1,7 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Frame postprocessing and output encoding for SGLang diffusion pipelines."""
+"""Frame interpolation and upscaling support for SGLang diffusion pipelines."""
 
-from importlib import import_module
+from sglang.multimodal_gen.runtime.postprocess.realesrgan_upscaler import (
+    ImageUpscaler,
+    batch_upscale_frames,
+    upscale_frames,
+)
+from sglang.multimodal_gen.runtime.postprocess.rife_interpolator import (
+    FrameInterpolator,
+    interpolate_video_frames,
+)
 
 __all__ = [
     "FrameInterpolator",
@@ -10,15 +18,3 @@ __all__ = [
     "batch_upscale_frames",
     "upscale_frames",
 ]
-
-
-def __getattr__(name: str):
-    # PNG output does not need the torch-based interpolation or upscaling modules.
-    if name not in __all__:
-        raise AttributeError(name)
-    module = (
-        "rife_interpolator"
-        if name in {"FrameInterpolator", "interpolate_video_frames"}
-        else "realesrgan_upscaler"
-    )
-    return getattr(import_module(f".{module}", __name__), name)

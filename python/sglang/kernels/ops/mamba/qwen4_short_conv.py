@@ -66,16 +66,16 @@ def can_fuse_qwen4_short_conv_state(
     """Return whether decode state movement can use the exact fused kernel."""
 
     return (
-        state.is_cuda
+        (state.is_cuda or state.device.type == "npu")
         and state.dtype in (torch.bfloat16, torch.float16)
         and state.dim() == 3
         and state.is_contiguous()
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
-        and state_indices.is_cuda
+        and (state_indices.is_cuda or state_indices.device.type == "npu")
         and state_indices.dtype == torch.long
         and state_indices.dim() == 1
         and state_indices.is_contiguous()
-        and x.is_cuda
+        and (x.is_cuda or x.device.type == "npu")
         and x.dtype == state.dtype
         and x.dim() == 2
         and x.is_contiguous()
@@ -92,6 +92,20 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
+    if state.device.type == "npu":
+        # On Ascend NPU, Triton 2D strided-width loads/stores (STATE_LEN=9) lower
+        # to scalar gather loops (~1.6 ms at B=32); native ACLNN index_select +
+        # cat + index_copy_ is ~10x faster and preserves slot 0 immutability.
+        old = state.index_select(0, state_indices)
+        conv_input = torch.cat([old, x.unsqueeze(-1)], dim=-1)
+        if x.shape[0]:
+            next_state = torch.where(
+                (state_indices != 0).view(-1, 1, 1),
+                conv_input[:, :, 1:],
+                old,
+            )
+            state.index_copy_(0, state_indices, next_state)
+        return conv_input
     state_len = state.shape[2]
     conv_input = torch.empty(
         (x.shape[0], x.shape[1], state_len + 1),
@@ -398,7 +412,6 @@ def _qwen4_verify_conv_prepare_kernel(
     x_ptr,
     state_ptr,
     indices_ptr,
-    intermediate_indices_ptr,
     valid_ptr,
     conv_ptr,
     intermediate_ptr,
@@ -406,7 +419,6 @@ def _qwen4_verify_conv_prepare_kernel(
     state_stride1,
     state_stride2,
     index_stride,
-    intermediate_index_stride,
     cache_stride0,
     cache_stride1,
     cache_stride2,
@@ -415,7 +427,6 @@ def _qwen4_verify_conv_prepare_kernel(
     WIDTH: tl.constexpr,
     STATE_LEN: tl.constexpr,
     HAS_INTERMEDIATE: tl.constexpr,
-    HAS_INTERMEDIATE_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
@@ -443,11 +454,6 @@ def _qwen4_verify_conv_prepare_kernel(
         mask,
     )
     if HAS_INTERMEDIATE and STATE_LEN > 0:
-        cache_row = req
-        if HAS_INTERMEDIATE_INDICES:
-            cache_row = tl.load(
-                intermediate_indices_ptr + req * intermediate_index_stride
-            ).to(tl.int64)
         step = offsets // (CHANNELS * STATE_LEN)
         channel = (offsets // STATE_LEN) % CHANNELS
         state_col = offsets % STATE_LEN
@@ -470,7 +476,7 @@ def _qwen4_verify_conv_prepare_kernel(
         value = tl.where(valid, tl.where(col < STATE_LEN, state, x), 0)
         tl.store(
             intermediate_ptr
-            + cache_row * cache_stride0
+            + req * cache_stride0
             + step * cache_stride1
             + channel * cache_stride2
             + state_col * cache_stride3,
@@ -552,29 +558,12 @@ def can_fuse_qwen4_verify_conv(
 
 
 def fused_qwen4_verify_conv(
-    x,
-    residual,
-    weight,
-    state,
-    state_indices,
-    valid,
-    width,
-    dilation,
-    intermediate,
-    *,
-    intermediate_state_indices: torch.Tensor | None = None,
+    x, residual, weight, state, state_indices, valid, width, dilation, intermediate
 ):
-    """Verify a draft block and save step windows in request or batch rows."""
     if not can_fuse_qwen4_verify_conv(
         x, residual, weight, state, state_indices, valid, width, dilation, intermediate
     ):
         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
-    if intermediate_state_indices is not None and (
-        intermediate_state_indices.shape != state_indices.shape
-        or intermediate_state_indices.dtype not in (torch.int32, torch.int64)
-        or intermediate_state_indices.device != x.device
-    ):
-        raise ValueError("invalid intermediate state indices for Qwen4 PLE verify")
     output = torch.empty_like(x)
     if x.shape[0] == 0:
         return output
@@ -590,21 +579,16 @@ def fused_qwen4_verify_conv(
         x,
         state,
         state_indices,
-        intermediate_state_indices,
         valid,
         conv_input,
         intermediate if intermediate is not None else x,
         *state.stride(),
         state_indices.stride(0),
-        intermediate_state_indices.stride(0)
-        if intermediate_state_indices is not None
-        else 0,
         *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
         CHANNELS=channels,
         WIDTH=width,
         STATE_LEN=state_len,
         HAS_INTERMEDIATE=intermediate is not None,
-        HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
         BLOCK=256,
     )
     conv = torch.nn.functional.conv1d(

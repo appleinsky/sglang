@@ -206,6 +206,7 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
             return
 
         dtype = torch.bfloat16
+        device = layer.w2_weight_packed.device
 
         # TODO: currently only support per tensor quant.
         layer.a13_scale = None

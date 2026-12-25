@@ -1,5 +1,4 @@
-from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Literal
 
 import torch
 
@@ -30,7 +29,10 @@ from ..attention_methods.dense_attention import (
 from ..attention_methods.dense_attention import (
     build_dense_attention_fixture,
     dense_attention_reference_with_custom_mask,
+    dense_fixture_inputs,
     make_dense_case_with_prefix_lens,
+    make_dense_padded_replay_inputs,
+    make_dense_random_inputs,
     prepare_dense_runner_inputs,
     run_dense_forward,
 )
@@ -49,6 +51,11 @@ from ..attention_methods.gdn_attention import (
     GDN_TREE_ATOL,
     GDNAttentionCase,
     _clone_gdn_cache,
+)
+from ..attention_methods.gdn_attention import (
+    _make_forward_batch as _make_gdn_forward_batch,
+)
+from ..attention_methods.gdn_attention import (
     _restore_gdn_cache,
     build_gdn_attention_fixture,
     expected_gdn_verify_output_from_inputs,
@@ -57,11 +64,6 @@ from ..attention_methods.gdn_attention import (
     make_gdn_random_inputs,
     prepare_gdn_runner_inputs,
     run_gdn_forward,
-)
-from ..attention_methods.hidden_inputs import (
-    hidden_fixture_inputs,
-    make_padded_hidden_replay_inputs,
-    make_random_hidden_inputs,
 )
 from ..attention_methods.kda_attention import DEFAULT_DEVICE as KDA_DEFAULT_DEVICE
 from ..attention_methods.kda_attention import DEFAULT_DTYPE as KDA_DEFAULT_DTYPE
@@ -77,6 +79,11 @@ from ..attention_methods.kda_attention import (
 from ..attention_methods.kda_attention import (
     KDAAttentionCase,
     _clone_kda_cache,
+)
+from ..attention_methods.kda_attention import (
+    _make_forward_batch as _make_kda_forward_batch,
+)
+from ..attention_methods.kda_attention import (
     _restore_kda_cache,
     build_kda_attention_fixture,
     expected_kda_verify_output_from_inputs,
@@ -101,6 +108,11 @@ from ..attention_methods.lightning_attention import (
 from ..attention_methods.lightning_attention import (
     LightningAttentionCase,
     _clone_lightning_cache,
+)
+from ..attention_methods.lightning_attention import (
+    _make_forward_batch as _make_lightning_forward_batch,
+)
+from ..attention_methods.lightning_attention import (
     _restore_lightning_cache,
     build_lightning_attention_fixture,
     expected_lightning_verify_output_from_inputs,
@@ -110,7 +122,6 @@ from ..attention_methods.lightning_attention import (
     prepare_lightning_runner_inputs,
     run_lightning_forward,
 )
-from ..attention_methods.linear_fixture import make_linear_forward_batch
 from ..attention_methods.mamba2_attention import DEFAULT_DEVICE as MAMBA2_DEFAULT_DEVICE
 from ..attention_methods.mamba2_attention import DEFAULT_DTYPE as MAMBA2_DEFAULT_DTYPE
 from ..attention_methods.mamba2_attention import (
@@ -160,7 +171,10 @@ from ..attention_methods.mla_attention import (
 from ..attention_methods.mla_attention import (
     build_mla_attention_fixture,
     make_mla_case_with_prefix_lens,
+    make_mla_padded_replay_inputs,
+    make_mla_random_inputs,
     mla_attention_reference_with_custom_mask,
+    mla_fixture_inputs,
     prepare_mla_runner_inputs,
     run_mla_forward,
 )
@@ -213,12 +227,12 @@ def _draft_tree_mask(
     return mask
 
 
-def _make_reference_masks(
+def _make_custom_masks(
     case,
     *,
     topk: int,
     device: str,
-) -> list[torch.Tensor]:
+) -> tuple[list[torch.Tensor], torch.Tensor]:
     draft_token_num = _check_target_verify_case(case)
     draft_mask = _draft_tree_mask(
         draft_token_num=draft_token_num,
@@ -226,6 +240,7 @@ def _make_reference_masks(
         device=device,
     )
     masks_by_req = []
+    flattened_masks = []
     for prefix_len in case.prefix_lens:
         seq_len = prefix_len + draft_token_num
         reference_mask = torch.ones(
@@ -237,7 +252,22 @@ def _make_reference_masks(
         reference_mask[:, prefix_len:] = draft_mask
         masks_by_req.append(reference_mask)
 
-    return masks_by_req
+        backend_mask = torch.zeros_like(reference_mask)
+        backend_mask[:, :seq_len] = reference_mask
+        flattened_masks.append(backend_mask.reshape(-1))
+
+    return masks_by_req, torch.cat(flattened_masks, dim=0)
+
+
+def _expected_case_and_masks_for_spec_verify(
+    case,
+    *,
+    topk: int,
+    spec_kind: SpecVerifyKind,
+    device: str,
+):
+    masks_by_req, _ = _make_custom_masks(case, topk=topk, device=device)
+    return case, masks_by_req
 
 
 def _make_retrieve_tensors(
@@ -268,12 +298,9 @@ def _make_spec_verify_input(
     topk: int,
     device: str,
     spec_kind: SpecVerifyKind,
-    masks_by_req: list[torch.Tensor] | None = None,
 ):
     draft_token_num = _check_target_verify_case(case)
-    if masks_by_req is None:
-        masks_by_req = _make_reference_masks(case, topk=topk, device=device)
-    custom_mask = torch.cat([mask.reshape(-1) for mask in masks_by_req])
+    _, custom_mask = _make_custom_masks(case, topk=topk, device=device)
     retrieve_index, retrieve_next_token, retrieve_next_sibling = _make_retrieve_tensors(
         case,
         topk=topk,
@@ -360,38 +387,29 @@ def _prepare_target_verify_batch(batch, case, device: str) -> None:
     batch.seq_lens_sum = sum(case.prefix_lens)
 
 
-def _run_masked_verify(
+def _target_verify_expected_output(
+    *,
+    reference_fn,
     fixture,
     case,
-    *,
-    topk,
-    spec_kind,
-    device,
-    fixture_inputs,
-    reference_fn,
-    run_forward,
-    atol,
-    rtol,
+    inputs,
+    topk: int,
+    spec_kind: SpecVerifyKind,
+    device: str,
 ):
-    batch = fixture.forward_batch
-    _prepare_target_verify_batch(batch, case, device)
-    masks = _make_reference_masks(case, topk=topk, device=device)
-    batch.spec_info = _make_spec_verify_input(
-        case, batch, topk=topk, device=device, spec_kind=spec_kind, masks_by_req=masks
-    )
-    inputs = fixture_inputs(fixture)
-    expected = reference_fn(
-        fixture.reference_module,
+    reference_case, masks_by_req = _expected_case_and_masks_for_spec_verify(
         case,
+        topk=topk,
+        spec_kind=spec_kind,
+        device=device,
+    )
+    return reference_fn(
+        fixture.reference_module,
+        reference_case,
         inputs["prefix_hidden"],
         inputs["input_hidden"],
-        masks,
+        masks_by_req,
     )
-    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
-        fixture.backend.init_forward_metadata(batch)
-        actual = run_forward(fixture, batch, inputs)
-
-    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
 
 
 def _prepare_spec_verify_batch(
@@ -428,11 +446,13 @@ def _run_spec_verify_cuda_graph_case(
     run_forward,
     reference_fn,
     build_kwargs: dict,
+    max_context_len: int,
+    dtype: torch.dtype,
+    device: str,
     capture_batch_size: int,
     atol: float,
     rtol: float,
 ):
-    device = build_kwargs["device"]
     draft_token_num = _check_target_verify_case(case)
     adapter = SpeculativeCudaGraphAdapter(
         build_fixture=build_fixture,
@@ -455,12 +475,16 @@ def _run_spec_verify_cuda_graph_case(
         ),
         prepare_inputs=prepare_inputs,
         run_forward=run_forward,
-        expected_output=lambda fixture, spec_case, inputs, _state: reference_fn(
-            fixture.reference_module,
-            spec_case,
-            inputs["prefix_hidden"],
-            inputs["input_hidden"],
-            _make_reference_masks(spec_case, topk=topk, device=device),
+        expected_output=lambda fixture, spec_case, inputs, _state: (
+            _target_verify_expected_output(
+                reference_fn=reference_fn,
+                fixture=fixture,
+                case=spec_case,
+                inputs=inputs,
+                topk=topk,
+                spec_kind=spec_kind,
+                device=device,
+            )
         ),
         max_num_tokens=lambda _case, bs: bs * draft_token_num,
         atol=atol,
@@ -472,8 +496,8 @@ def _run_spec_verify_cuda_graph_case(
         adapter=adapter,
         build_kwargs=build_kwargs,
         capture_batch_size=capture_batch_size,
-        max_context_len=build_kwargs["max_context_len"],
-        dtype=build_kwargs["dtype"],
+        max_context_len=max_context_len,
+        dtype=dtype,
         device=device,
     )
 
@@ -499,18 +523,34 @@ def run_dense_spec_verify_case(
         dtype=dtype,
         device=device,
     )
-    _run_masked_verify(
-        fixture,
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    reference_case, masks_by_req = _expected_case_and_masks_for_spec_verify(
         case,
         topk=topk,
         spec_kind=spec_kind,
         device=device,
-        fixture_inputs=hidden_fixture_inputs,
-        reference_fn=dense_attention_reference_with_custom_mask,
-        run_forward=run_dense_forward,
-        atol=DENSE_ATOL,
-        rtol=DENSE_RTOL,
     )
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
+        case,
+        fixture.forward_batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
+    )
+    inputs = dense_fixture_inputs(fixture)
+    expected = dense_attention_reference_with_custom_mask(
+        fixture.reference_module,
+        reference_case,
+        inputs["prefix_hidden"],
+        inputs["input_hidden"],
+        masks_by_req,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_dense_forward(fixture, fixture.forward_batch, inputs)
+
+    torch.testing.assert_close(actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL)
 
 
 def run_dense_eagle_verify_case(
@@ -558,9 +598,9 @@ def run_dense_spec_verify_cuda_graph_case(
         build_fixture=build_dense_attention_fixture,
         make_case_with_prefix_lens=make_dense_case_with_prefix_lens,
         make_forward_batch=_make_dense_forward_batch,
-        fixture_inputs=hidden_fixture_inputs,
-        make_capture_inputs=make_random_hidden_inputs,
-        make_replay_inputs=make_padded_hidden_replay_inputs,
+        fixture_inputs=dense_fixture_inputs,
+        make_capture_inputs=make_dense_random_inputs,
+        make_replay_inputs=make_dense_padded_replay_inputs,
         prepare_inputs=prepare_dense_runner_inputs,
         run_forward=run_dense_forward,
         reference_fn=dense_attention_reference_with_custom_mask,
@@ -571,111 +611,13 @@ def run_dense_spec_verify_cuda_graph_case(
             dtype=dtype,
             device=device,
         ),
+        max_context_len=max_context_len,
+        dtype=dtype,
+        device=device,
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=DENSE_ATOL,
         rtol=DENSE_RTOL,
     )
-
-
-@dataclass(frozen=True)
-class _LinearVerifyRunner:
-    build_fixture: Callable
-    make_case: Callable
-    fixture_inputs: Callable
-    make_capture_inputs: Callable
-    prepare_inputs: Callable
-    run_forward: Callable
-    expected_output: Callable
-    clone_state: Callable
-    restore_state: Callable
-    make_forward_batch: Callable = make_linear_forward_batch
-
-    def run_eager(self, testcase, case, *, topk, spec_kind, atol, rtol, **build_kwargs):
-        fixture = self.build_fixture(testcase, case, **build_kwargs)
-        batch = fixture.forward_batch
-        _prepare_spec_verify_batch(
-            case, batch, topk=topk, device=build_kwargs["device"], spec_kind=spec_kind
-        )
-        inputs = self.fixture_inputs(fixture)
-        initial_state = self.clone_state(fixture)
-        expected = self.expected_output(fixture, case, inputs, initial_state, topk=topk)
-
-        with (
-            torch.no_grad(),
-            forward_context(ForwardContext(attn_backend=fixture.backend)),
-        ):
-            fixture.backend.init_forward_metadata(batch)
-            actual = self.run_forward(fixture, batch, inputs)
-
-        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
-
-    def run_graph(
-        self,
-        testcase,
-        case,
-        *,
-        topk,
-        spec_kind,
-        atol,
-        rtol,
-        capture_batch_size,
-        **build_kwargs,
-    ):
-        capture_batch_size = capture_batch_size or case.batch_size
-        device = build_kwargs["device"]
-        adapter = SpeculativeCudaGraphAdapter(
-            build_fixture=self.build_fixture,
-            make_capture_case=lambda base, name, capture_prefix_len, bs: self.make_case(
-                base, name, (capture_prefix_len,) * bs
-            ),
-            make_replay_case=lambda base, name, _pad_prefix_lens: self.make_case(
-                base, name, base.prefix_lens
-            ),
-            make_forward_batch=self.make_forward_batch,
-            fixture_inputs=self.fixture_inputs,
-            make_capture_inputs=self.make_capture_inputs,
-            make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: (
-                self.fixture_inputs(fixture)
-            ),
-            prepare_batch=lambda spec_case, batch: _prepare_spec_verify_batch(
-                spec_case, batch, topk=topk, device=device, spec_kind=spec_kind
-            ),
-            prepare_inputs=self.prepare_inputs,
-            run_forward=self.run_forward,
-            expected_output=lambda fixture, spec_case, inputs, state: (
-                self.expected_output(fixture, spec_case, inputs, state, topk=topk)
-            ),
-            clone_state=self.clone_state,
-            restore_state=self.restore_state,
-            allow_padding=False,
-            run_graph_eager=False,
-            compare_replay_to_graph_eager=False,
-            atol=atol,
-            rtol=rtol,
-        )
-        run_speculative_cuda_graph_case(
-            testcase,
-            case,
-            adapter=adapter,
-            build_kwargs=build_kwargs,
-            capture_batch_size=capture_batch_size,
-            max_context_len=build_kwargs["max_context_len"],
-            dtype=build_kwargs["dtype"],
-            device=device,
-        )
-
-
-_GDN_VERIFY = _LinearVerifyRunner(
-    build_fixture=build_gdn_attention_fixture,
-    make_case=make_gdn_case_with_prefix_lens,
-    fixture_inputs=gdn_fixture_inputs,
-    make_capture_inputs=make_gdn_random_inputs,
-    prepare_inputs=prepare_gdn_runner_inputs,
-    run_forward=run_gdn_forward,
-    expected_output=expected_gdn_verify_output_from_inputs,
-    clone_state=_clone_gdn_cache,
-    restore_state=_restore_gdn_cache,
-)
 
 
 def run_gdn_eagle_verify_case(
@@ -690,18 +632,51 @@ def run_gdn_eagle_verify_case(
     dtype: torch.dtype = GDN_DEFAULT_DTYPE,
     device: str = GDN_DEFAULT_DEVICE,
 ):
-    _GDN_VERIFY.run_eager(
+    fixture = build_gdn_attention_fixture(
         testcase,
         case,
-        topk=topk,
-        spec_kind=spec_kind,
-        atol=GDN_TREE_ATOL if topk > 1 else GDN_ATOL,
-        rtol=GDN_RTOL,
         head_k_dim=head_k_dim,
         head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
+    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
+        case,
+        fixture.forward_batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
+    )
+    inputs = gdn_fixture_inputs(fixture)
+    initial_state = _clone_gdn_cache(fixture)
+    expected = expected_gdn_verify_output_from_inputs(
+        fixture,
+        case,
+        inputs,
+        initial_state,
+        topk=topk,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_gdn_forward(fixture, fixture.forward_batch, inputs)
+
+    atol = GDN_TREE_ATOL if topk > 1 else GDN_ATOL
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=GDN_RTOL)
+
+
+def _prepare_gdn_verify_batch(
+    case, batch, *, topk: int, device: str, spec_kind: SpecVerifyKind = "eagle"
+) -> None:
+    _prepare_target_verify_batch(batch, case, device)
+    batch.spec_info = _make_spec_verify_input(
+        case,
+        batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
     )
 
 
@@ -718,16 +693,60 @@ def run_gdn_eagle_verify_cuda_graph_case(
     device: str = GDN_DEFAULT_DEVICE,
     cuda_graph_capture_batch_size: int | None = None,
 ):
-    _GDN_VERIFY.run_graph(
+    cuda_graph_capture_batch_size = cuda_graph_capture_batch_size or case.batch_size
+    atol = GDN_TREE_ATOL if topk > 1 else GDN_ATOL
+    adapter = SpeculativeCudaGraphAdapter(
+        build_fixture=build_gdn_attention_fixture,
+        make_capture_case=lambda base, name, capture_prefix_len, bs: (
+            make_gdn_case_with_prefix_lens(base, name, (capture_prefix_len,) * bs)
+        ),
+        make_replay_case=lambda base, name, _pad_prefix_lens: (
+            make_gdn_case_with_prefix_lens(base, name, base.prefix_lens)
+        ),
+        make_forward_batch=_make_gdn_forward_batch,
+        fixture_inputs=gdn_fixture_inputs,
+        make_capture_inputs=make_gdn_random_inputs,
+        make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: gdn_fixture_inputs(
+            fixture
+        ),
+        prepare_batch=lambda spec_case, batch: _prepare_gdn_verify_batch(
+            spec_case,
+            batch,
+            topk=topk,
+            device=device,
+            spec_kind=spec_kind,
+        ),
+        prepare_inputs=prepare_gdn_runner_inputs,
+        run_forward=run_gdn_forward,
+        expected_output=lambda fixture, spec_case, inputs, state: (
+            expected_gdn_verify_output_from_inputs(
+                fixture,
+                spec_case,
+                inputs,
+                state,
+                topk=topk,
+            )
+        ),
+        clone_state=_clone_gdn_cache,
+        restore_state=_restore_gdn_cache,
+        allow_padding=False,
+        run_graph_eager=False,
+        compare_replay_to_graph_eager=False,
+        atol=atol,
+        rtol=GDN_RTOL,
+    )
+    run_speculative_cuda_graph_case(
         testcase,
         case,
-        topk=topk,
-        spec_kind=spec_kind,
-        atol=GDN_TREE_ATOL if topk > 1 else GDN_ATOL,
-        rtol=GDN_RTOL,
+        adapter=adapter,
+        build_kwargs=dict(
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            max_context_len=max_context_len,
+            dtype=dtype,
+            device=device,
+        ),
         capture_batch_size=cuda_graph_capture_batch_size,
-        head_k_dim=head_k_dim,
-        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -757,18 +776,29 @@ def run_mla_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _run_masked_verify(
-        fixture,
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    masks_by_req, _ = _make_custom_masks(case, topk=topk, device=device)
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
+        fixture.forward_batch,
         topk=topk,
-        spec_kind=spec_kind,
         device=device,
-        fixture_inputs=hidden_fixture_inputs,
-        reference_fn=mla_attention_reference_with_custom_mask,
-        run_forward=run_mla_forward,
-        atol=MLA_ATOL,
-        rtol=MLA_RTOL,
+        spec_kind=spec_kind,
     )
+    inputs = mla_fixture_inputs(fixture)
+    expected = mla_attention_reference_with_custom_mask(
+        fixture.reference_module,
+        case,
+        inputs["prefix_hidden"],
+        inputs["input_hidden"],
+        masks_by_req,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_mla_forward(fixture, fixture.forward_batch, inputs)
+
+    torch.testing.assert_close(actual, expected, atol=MLA_ATOL, rtol=MLA_RTOL)
 
 
 def run_mla_eagle_verify_cuda_graph_case(
@@ -793,9 +823,9 @@ def run_mla_eagle_verify_cuda_graph_case(
         build_fixture=build_mla_attention_fixture,
         make_case_with_prefix_lens=make_mla_case_with_prefix_lens,
         make_forward_batch=_make_mla_forward_batch,
-        fixture_inputs=hidden_fixture_inputs,
-        make_capture_inputs=make_random_hidden_inputs,
-        make_replay_inputs=make_padded_hidden_replay_inputs,
+        fixture_inputs=mla_fixture_inputs,
+        make_capture_inputs=make_mla_random_inputs,
+        make_replay_inputs=make_mla_padded_replay_inputs,
         prepare_inputs=prepare_mla_runner_inputs,
         run_forward=run_mla_forward,
         reference_fn=mla_attention_reference_with_custom_mask,
@@ -807,6 +837,9 @@ def run_mla_eagle_verify_cuda_graph_case(
             dtype=dtype,
             device=device,
         ),
+        max_context_len=max_context_len,
+        dtype=dtype,
+        device=device,
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=MLA_ATOL,
         rtol=MLA_RTOL,
@@ -919,19 +952,6 @@ def run_dsv4_eagle_verify_cuda_graph_case(
     )
 
 
-_KDA_VERIFY = _LinearVerifyRunner(
-    build_fixture=build_kda_attention_fixture,
-    make_case=make_kda_case_with_prefix_lens,
-    fixture_inputs=kda_fixture_inputs,
-    make_capture_inputs=make_kda_random_inputs,
-    prepare_inputs=prepare_kda_runner_inputs,
-    run_forward=run_kda_forward,
-    expected_output=expected_kda_verify_output_from_inputs,
-    clone_state=_clone_kda_cache,
-    restore_state=_restore_kda_cache,
-)
-
-
 def run_kda_eagle_verify_case(
     testcase,
     case: KDAAttentionCase,
@@ -955,17 +975,46 @@ def run_kda_eagle_verify_case(
     """KDA EAGLE chain/tree verify (eager). Mirrors `run_gdn_eagle_verify_case`.
     `expected_kda_verify_output_from_inputs` consumes the raw `a_raw / b_raw`
     keys surfaced by `kda_fixture_inputs`."""
-    _KDA_VERIFY.run_eager(
+    fixture = build_kda_attention_fixture(
         testcase,
         case,
-        topk=topk,
-        spec_kind=spec_kind,
-        atol=atol,
-        rtol=rtol,
         head_k_dim=head_k_dim,
         head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
+        device=device,
+    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
+        case,
+        fixture.forward_batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
+    )
+    inputs = kda_fixture_inputs(fixture)
+    initial_state = _clone_kda_cache(fixture)
+    expected = expected_kda_verify_output_from_inputs(
+        fixture,
+        case,
+        inputs,
+        initial_state,
+        topk=topk,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_kda_forward(fixture, fixture.forward_batch, inputs)
+
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+def _prepare_kda_verify_batch(case, batch, *, topk: int, device: str) -> None:
+    _prepare_target_verify_batch(batch, case, device)
+    batch.spec_info = _make_eagle_verify_input(
+        case,
+        batch,
+        topk=topk,
         device=device,
     )
 
@@ -985,33 +1034,62 @@ def run_kda_eagle_verify_cuda_graph_case(
     atol: float = 1e-1,
     rtol: float = 1e-1,
 ):
-    _KDA_VERIFY.run_graph(
-        testcase,
-        case,
-        topk=topk,
-        spec_kind="eagle",
+    cuda_graph_capture_batch_size = cuda_graph_capture_batch_size or case.batch_size
+    adapter = SpeculativeCudaGraphAdapter(
+        build_fixture=build_kda_attention_fixture,
+        make_capture_case=lambda base, name, capture_prefix_len, bs: (
+            make_kda_case_with_prefix_lens(base, name, (capture_prefix_len,) * bs)
+        ),
+        make_replay_case=lambda base, name, _pad_prefix_lens: (
+            make_kda_case_with_prefix_lens(base, name, base.prefix_lens)
+        ),
+        make_forward_batch=_make_kda_forward_batch,
+        fixture_inputs=kda_fixture_inputs,
+        make_capture_inputs=make_kda_random_inputs,
+        make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: kda_fixture_inputs(
+            fixture
+        ),
+        prepare_batch=lambda spec_case, batch: _prepare_kda_verify_batch(
+            spec_case,
+            batch,
+            topk=topk,
+            device=device,
+        ),
+        prepare_inputs=prepare_kda_runner_inputs,
+        run_forward=run_kda_forward,
+        expected_output=lambda fixture, spec_case, inputs, state: (
+            expected_kda_verify_output_from_inputs(
+                fixture,
+                spec_case,
+                inputs,
+                state,
+                topk=topk,
+            )
+        ),
+        clone_state=_clone_kda_cache,
+        restore_state=_restore_kda_cache,
+        allow_padding=False,
+        run_graph_eager=False,
+        compare_replay_to_graph_eager=False,
         atol=atol,
         rtol=rtol,
+    )
+    run_speculative_cuda_graph_case(
+        testcase,
+        case,
+        adapter=adapter,
+        build_kwargs=dict(
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            max_context_len=max_context_len,
+            dtype=dtype,
+            device=device,
+        ),
         capture_batch_size=cuda_graph_capture_batch_size,
-        head_k_dim=head_k_dim,
-        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
     )
-
-
-_LIGHTNING_VERIFY = _LinearVerifyRunner(
-    build_fixture=build_lightning_attention_fixture,
-    make_case=make_lightning_case_with_prefix_lens,
-    fixture_inputs=lightning_fixture_inputs,
-    make_capture_inputs=make_lightning_random_inputs,
-    prepare_inputs=prepare_lightning_runner_inputs,
-    run_forward=run_lightning_forward,
-    expected_output=expected_lightning_verify_output_from_inputs,
-    clone_state=_clone_lightning_cache,
-    restore_state=_restore_lightning_cache,
-)
 
 
 def run_lightning_eagle_verify_case(
@@ -1030,16 +1108,45 @@ def run_lightning_eagle_verify_case(
     atol: float = 1e-1,
     rtol: float = 1e-1,
 ):
-    _LIGHTNING_VERIFY.run_eager(
+    fixture = build_lightning_attention_fixture(
         testcase,
         case,
-        topk=topk,
-        spec_kind=spec_kind,
-        atol=atol,
-        rtol=rtol,
         head_dim=head_dim,
         max_context_len=max_context_len,
         dtype=dtype,
+        device=device,
+    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
+        case,
+        fixture.forward_batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
+    )
+    inputs = lightning_fixture_inputs(fixture)
+    initial_state = _clone_lightning_cache(fixture)
+    expected = expected_lightning_verify_output_from_inputs(
+        fixture,
+        case,
+        inputs,
+        initial_state,
+        topk=topk,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_lightning_forward(fixture, fixture.forward_batch, inputs)
+
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+def _prepare_lightning_verify_batch(case, batch, *, topk: int, device: str) -> None:
+    _prepare_target_verify_batch(batch, case, device)
+    batch.spec_info = _make_eagle_verify_input(
+        case,
+        batch,
+        topk=topk,
         device=device,
     )
 
@@ -1057,33 +1164,61 @@ def run_lightning_eagle_verify_cuda_graph_case(
     atol: float = 1e-1,
     rtol: float = 1e-1,
 ):
-    _LIGHTNING_VERIFY.run_graph(
-        testcase,
-        case,
-        topk=topk,
-        spec_kind="eagle",
+    cuda_graph_capture_batch_size = cuda_graph_capture_batch_size or case.batch_size
+    adapter = SpeculativeCudaGraphAdapter(
+        build_fixture=build_lightning_attention_fixture,
+        make_capture_case=lambda base, name, capture_prefix_len, bs: (
+            make_lightning_case_with_prefix_lens(base, name, (capture_prefix_len,) * bs)
+        ),
+        make_replay_case=lambda base, name, _pad_prefix_lens: (
+            make_lightning_case_with_prefix_lens(base, name, base.prefix_lens)
+        ),
+        make_forward_batch=_make_lightning_forward_batch,
+        fixture_inputs=lightning_fixture_inputs,
+        make_capture_inputs=make_lightning_random_inputs,
+        make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: (
+            lightning_fixture_inputs(fixture)
+        ),
+        prepare_batch=lambda spec_case, batch: _prepare_lightning_verify_batch(
+            spec_case,
+            batch,
+            topk=topk,
+            device=device,
+        ),
+        prepare_inputs=prepare_lightning_runner_inputs,
+        run_forward=run_lightning_forward,
+        expected_output=lambda fixture, spec_case, inputs, state: (
+            expected_lightning_verify_output_from_inputs(
+                fixture,
+                spec_case,
+                inputs,
+                state,
+                topk=topk,
+            )
+        ),
+        clone_state=_clone_lightning_cache,
+        restore_state=_restore_lightning_cache,
+        allow_padding=False,
+        run_graph_eager=False,
+        compare_replay_to_graph_eager=False,
         atol=atol,
         rtol=rtol,
+    )
+    run_speculative_cuda_graph_case(
+        testcase,
+        case,
+        adapter=adapter,
+        build_kwargs=dict(
+            head_dim=head_dim,
+            max_context_len=max_context_len,
+            dtype=dtype,
+            device=device,
+        ),
         capture_batch_size=cuda_graph_capture_batch_size,
-        head_dim=head_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
     )
-
-
-_MAMBA2_VERIFY = _LinearVerifyRunner(
-    build_fixture=build_mamba2_attention_fixture,
-    make_case=make_mamba2_case_with_prefix_lens,
-    fixture_inputs=mamba2_fixture_inputs,
-    make_capture_inputs=make_mamba2_random_inputs,
-    prepare_inputs=prepare_mamba2_runner_inputs,
-    run_forward=run_mamba2_forward,
-    expected_output=expected_mamba2_verify_output_from_inputs,
-    clone_state=_clone_mamba2_cache,
-    restore_state=_restore_mamba2_cache,
-    make_forward_batch=_make_mamba2_forward_batch,
-)
 
 
 def run_mamba2_eagle_verify_case(
@@ -1111,15 +1246,44 @@ def run_mamba2_eagle_verify_case(
             "reference. The production kernel supports tree verify. See "
             "`expected_mamba2_verify_output_from_inputs`."
         )
-    _MAMBA2_VERIFY.run_eager(
+    fixture = build_mamba2_attention_fixture(
         testcase,
         case,
-        topk=topk,
-        spec_kind=spec_kind,
-        atol=atol,
-        rtol=rtol,
         max_context_len=max_context_len,
         dtype=dtype,
+        device=device,
+    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    fixture.forward_batch.spec_info = _make_spec_verify_input(
+        case,
+        fixture.forward_batch,
+        topk=topk,
+        device=device,
+        spec_kind=spec_kind,
+    )
+    inputs = mamba2_fixture_inputs(fixture)
+    initial_state = _clone_mamba2_cache(fixture)
+    expected = expected_mamba2_verify_output_from_inputs(
+        fixture,
+        case,
+        inputs,
+        initial_state,
+        topk=topk,
+    )
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        actual = run_mamba2_forward(fixture, fixture.forward_batch, inputs)
+
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+def _prepare_mamba2_verify_batch(case, batch, *, topk: int, device: str) -> None:
+    _prepare_target_verify_batch(batch, case, device)
+    batch.spec_info = _make_eagle_verify_input(
+        case,
+        batch,
+        topk=topk,
         device=device,
     )
 
@@ -1140,13 +1304,55 @@ def run_mamba2_eagle_verify_cuda_graph_case(
     CG-replay drift, mirroring the CG-decode tolerance."""
     if topk != 1:
         testcase.skipTest("Mamba2 tree verify (topk>1) is structurally unsupported.")
-    _MAMBA2_VERIFY.run_graph(
-        testcase,
-        case,
-        topk=topk,
-        spec_kind="eagle",
+    cuda_graph_capture_batch_size = cuda_graph_capture_batch_size or case.batch_size
+    adapter = SpeculativeCudaGraphAdapter(
+        build_fixture=build_mamba2_attention_fixture,
+        make_capture_case=lambda base, name, capture_prefix_len, bs: (
+            make_mamba2_case_with_prefix_lens(base, name, (capture_prefix_len,) * bs)
+        ),
+        make_replay_case=lambda base, name, _pad_prefix_lens: (
+            make_mamba2_case_with_prefix_lens(base, name, base.prefix_lens)
+        ),
+        make_forward_batch=_make_mamba2_forward_batch,
+        fixture_inputs=mamba2_fixture_inputs,
+        make_capture_inputs=make_mamba2_random_inputs,
+        make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: (
+            mamba2_fixture_inputs(fixture)
+        ),
+        prepare_batch=lambda spec_case, batch: _prepare_mamba2_verify_batch(
+            spec_case,
+            batch,
+            topk=topk,
+            device=device,
+        ),
+        prepare_inputs=prepare_mamba2_runner_inputs,
+        run_forward=run_mamba2_forward,
+        expected_output=lambda fixture, spec_case, inputs, state: (
+            expected_mamba2_verify_output_from_inputs(
+                fixture,
+                spec_case,
+                inputs,
+                state,
+                topk=topk,
+            )
+        ),
+        clone_state=_clone_mamba2_cache,
+        restore_state=_restore_mamba2_cache,
+        allow_padding=False,
+        run_graph_eager=False,
+        compare_replay_to_graph_eager=False,
         atol=MAMBA2_GRAPH_ATOL,
         rtol=MAMBA2_GRAPH_RTOL,
+    )
+    run_speculative_cuda_graph_case(
+        testcase,
+        case,
+        adapter=adapter,
+        build_kwargs=dict(
+            max_context_len=max_context_len,
+            dtype=dtype,
+            device=device,
+        ),
         capture_batch_size=cuda_graph_capture_batch_size,
         max_context_len=max_context_len,
         dtype=dtype,

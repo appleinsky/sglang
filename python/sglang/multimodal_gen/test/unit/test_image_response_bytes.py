@@ -23,9 +23,6 @@ from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import unpack_tensors
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
-from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
-    async_scheduler_client,
-)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     MaterializedOutput,
     save_materialized_output,
@@ -40,6 +37,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
 )
+from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 
 
 def _frame(channels: int) -> np.ndarray:
@@ -362,18 +360,10 @@ def test_disagg_returns_pixels_for_head_encoding(
 
 
 @pytest.mark.parametrize("endpoint", ["generations", "edits"])
-@pytest.mark.parametrize(
-    ("response_format", "persistent", "sampling_cls"),
-    [
-        ("b64_json", False, SamplingParams),
-        ("b64_json", True, SamplingParams),
-        ("url", True, SamplingParams),
-        ("url", True, image_api.GlmImageSamplingParams),
-    ],
-)
+@pytest.mark.parametrize("persistent", [False, True])
 @pytest.mark.parametrize("error", [None, "output save failed"])
-def test_image_response_publishes_only_successful_outputs(
-    monkeypatch, tmp_path, endpoint, response_format, persistent, sampling_cls, error
+def test_b64_response_publishes_only_successful_outputs(
+    monkeypatch, tmp_path, endpoint, persistent, error
 ):
     output_path = str(tmp_path / "outputs") if persistent else None
     monkeypatch.setattr(
@@ -382,7 +372,7 @@ def test_image_response_publishes_only_successful_outputs(
         lambda: SimpleNamespace(output_path=output_path, input_save_path=None),
     )
     monkeypatch.setattr(
-        image_api, "resolve_sampling_params_cls", lambda _: sampling_cls
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
     )
     monkeypatch.setattr(image_api, "maybe_enhance_prompt", AsyncMock(return_value="p"))
     monkeypatch.setattr(image_api.cloud_storage, "is_enabled", lambda: False)
@@ -390,9 +380,7 @@ def test_image_response_publishes_only_successful_outputs(
 
     def build(request_id, **kwargs):
         captured.update(kwargs)
-        if endpoint == "edits":
-            assert os.path.isfile(kwargs["image_path"][0])
-        return sampling_cls()
+        return SamplingParams()
 
     monkeypatch.setattr(image_api, "_build_request_sampling_params", build)
     monkeypatch.setattr(
@@ -411,9 +399,7 @@ def test_image_response_publishes_only_successful_outputs(
         # no file exists at the returned path; the response must not need one
         path = os.path.join(captured["output_path"], captured["output_file_name"])
         return OutputBatch(
-            output_file_paths=[path],
-            output_image_bytes=[png] if captured["return_image_bytes"] else None,
-            error=error,
+            output_file_paths=[path], output_image_bytes=[png], error=error
         )
 
     monkeypatch.setattr(async_scheduler_client, "forward", generate)
@@ -423,19 +409,15 @@ def test_image_response_publishes_only_successful_outputs(
         if endpoint == "generations":
             response = client.post(
                 "/v1/images/generations",
-                json={"prompt": "p", "response_format": response_format},
+                json={"prompt": "p", "response_format": "b64_json"},
             )
         else:
             response = client.post(
                 "/v1/images/edits",
-                data={"prompt": "p", "response_format": response_format},
+                data={"prompt": "p", "response_format": "b64_json"},
                 files={"image": ("reference.png", png, "image/png")},
             )
 
-    if not persistent:
-        assert not os.path.exists(captured["output_path"])
-    if endpoint == "edits":
-        assert not os.path.exists(captured["image_path"][0])
     if error:
         assert response.status_code == 500, response.text
         assert "b64_json" not in response.text
@@ -444,15 +426,6 @@ def test_image_response_publishes_only_successful_outputs(
     assert response.headers["content-type"] == "application/json"
     image_api.ImageResponse.model_validate_json(response.content)
     (item,) = response.json()["data"]
-    if response_format == "b64_json":
-        assert base64.b64decode(item["b64_json"]) == png
-    else:
-        assert item["url"].endswith("/content")
-        assert not item.get("b64_json")
-    if sampling_cls is image_api.GlmImageSamplingParams:
-        assert item["resize"] == "23x17"
-    assert captured["return_image_bytes"] is (
-        response_format == "b64_json"
-        or sampling_cls is image_api.GlmImageSamplingParams
-    )
+    assert base64.b64decode(item["b64_json"]) == png
+    assert captured["return_image_bytes"] is True
     assert captured["save_output"] is persistent

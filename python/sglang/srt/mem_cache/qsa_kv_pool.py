@@ -22,10 +22,8 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
-from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
-_is_npu = is_npu()
 
 # State layer IDs are serialized as uint32 by the disaggregation protocols.
 # Reserve the value below PLE's request-wide sentinel for QSA's request-wide
@@ -43,8 +41,18 @@ QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
 
 def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     """Storage dtype of the compressed QSA indexer cache for a CLI value."""
-    if name in ("auto", "bfloat16"):
-        return torch.bfloat16
+    if name in ("auto", "bfloat16", "float16"):
+        try:
+            from sglang.srt.utils.device import is_npu
+
+            if is_npu():
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
+
+                if is_npu_arch10():
+                    return torch.float16
+        except Exception:
+            pass
+        return torch.float16 if name == "float16" else torch.bfloat16
     if name == "fp8_e4m3":
         return torch.float8_e4m3fn
     raise ValueError(
@@ -174,11 +182,15 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
         self.qsa_block_topk = self.qsa_token_topk // self.qsa_compress_ratio
-        if qsa_indexer_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if qsa_indexer_dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn):
             raise ValueError(
-                "QSA compressed indexer cache dtype must be bfloat16 or "
+                "QSA compressed indexer cache dtype must be bfloat16, float16 or "
                 f"float8_e4m3fn, got {qsa_indexer_dtype}"
             )
+        if dtype == torch.float16:
+            self.index_state_dtype = torch.float16
+            if qsa_indexer_dtype == torch.bfloat16:
+                qsa_indexer_dtype = torch.float16
         # Storage dtype of the compressed keys and the index Q (the GEMM operands).
         self.qsa_compressed_dtype = qsa_indexer_dtype
         logger.info(
@@ -275,7 +287,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
     ) -> None:
         buffer = self.get_qsa_key_state_buffer(layer_id)
-        buffer[loc.long()] = token_k.to(buffer.dtype)
+        buffer.index_copy_(0, loc.long(), token_k.to(buffer.dtype).contiguous())
 
     def set_qsa_rope_position_buffer(
         self, loc: torch.Tensor, positions: torch.Tensor
@@ -287,12 +299,9 @@ class QSATokenToKVPool(HybridLinearKVPool):
             raise ValueError(
                 f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
             )
-        positions_t = positions.transpose(0, 1)
-        if _is_npu:
-            # On 950DT, IndexPut can crash on non-contiguous positions
-            # when the last prefill chunk contains only one token.
-            positions_t = positions_t.contiguous()
-        self.qsa_rope_position_buffer[loc.long()] = positions_t
+        self.qsa_rope_position_buffer.index_copy_(
+            0, loc.long(), positions.transpose(0, 1).contiguous()
+        )
 
     def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
         return self.qsa_rope_position_buffer[loc.long()]
@@ -308,7 +317,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
     ) -> None:
         buffer = self.get_qsa_compressed_k_buffer(layer_id)
-        buffer[loc.long()] = compressed_k.to(buffer.dtype)
+        buffer.index_copy_(0, loc.long(), compressed_k.to(buffer.dtype).contiguous())
 
     @staticmethod
     def _get_paged_state_buf_infos(tensors, page_size: int):

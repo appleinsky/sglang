@@ -11,9 +11,6 @@
 // kSplit (decode / verify batches too small to fill the GPU one row per CTA): grid.y CTAs share
 // a row, each over a contiguous range of its key tiles, and leave the unnormalized output, the
 // running max and the row sum in fp32 for sparse_mla_split_combine_kernel.
-//
-// kWideRows (a KV pool past 31-bit byte offsets): each row load builds its own descriptor from a
-// 64-bit row pointer; a smaller pool reads every row through one descriptor, which is cheaper.
 #pragma once
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
@@ -52,7 +49,7 @@ struct Params {
   const __bf16* q_rope;
   const uint8_t* kv;
   const int32_t* idx;
-  int64_t kv_rows;  // KV pool row count
+  uint32_t kv_bytes;  // KV pool size; rows are addressed by a 32-bit buffer offset
   __bf16* out;
   float* lse;
   int64_t sqn_t, sqn_h, sqr_t, sqr_h;  // element strides
@@ -109,7 +106,7 @@ SGL_DEVICE float xsum16(float x) {
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (lanes 0..40 move one 16-B chunk each), addressed from wave-uniform indices.
-template <bool kSplit, bool kWideRows>
+template <bool kSplit>
 __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Params p) {
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
@@ -164,8 +161,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     return k < p.topk ? v : -1;
   };
   // Invalid rows read through an empty descriptor: out-of-range buffer loads return zeros.
-  const __amdgpu_buffer_rsrc_t rsrc_kv = __builtin_amdgcn_make_buffer_rsrc(
-      const_cast<uint8_t*>(p.kv), 0, kWideRows ? 0 : static_cast<int>(p.kv_rows * kRow), kBufferConfig);
+  const __amdgpu_buffer_rsrc_t rsrc_kv =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, static_cast<int>(p.kv_bytes), kBufferConfig);
   const __amdgpu_buffer_rsrc_t rsrc_none =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
   auto issue_kv = [&](int stage, int vidx) {
@@ -175,19 +172,10 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
       for (int r = 0; r < kRowsPerWave; ++r) {
         const int id = __builtin_amdgcn_readlane(vidx, r);
         auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][(kRowsPerWave * w + r) * kRow];
-        if constexpr (kWideRows) {
-          if (id >= 0 && static_cast<int64_t>(id) < p.kv_rows) {
-            const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
-                const_cast<uint8_t*>(p.kv + static_cast<int64_t>(id) * kRow), 0, kRow, kBufferConfig);
-            __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_row, dst, 16, l * 16, 0, 0, 0);
-          } else {
-            __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_none, dst, 16, l * 16, 0, 0, 0);
-          }
-        } else if (id >= 0) {
+        if (id >= 0)
           __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_kv, dst, 16, l * 16, id * kRow, 0, 0);
-        } else {
+        else
           __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_none, dst, 16, l * 16, 0, 0, 0);
-        }
       }
     }
   };
@@ -378,19 +366,15 @@ __global__ __launch_bounds__(128) void sparse_mla_split_combine_kernel(const Par
 }  // namespace sparse_mla_prefill_gfx950
 
 struct SparseMlaPrefillGfx950Kernel {
-  // Whether the pool's rows reach past a 31-bit buffer offset.
-  static bool wide_rows(const tvm::ffi::TensorView kv) {
-    return kv.size(0) * sparse_mla_prefill_gfx950::kRow > 0x7fffffffLL;
-  }
-
   static void
-  run(const tvm::ffi::TensorView q_nope,                   // [T, H, 512] bf16, unit inner stride
-      const tvm::ffi::TensorView q_rope,                   // [T, H, 64] bf16, unit inner stride
-      const tvm::ffi::TensorView kv,                       // [N, 656] uint8 fp8_ds_mla rows
-      const tvm::ffi::TensorView indices,                  // [T, topk] int32, -1 = no key
-      const tvm::ffi::TensorView out,                      // [T, H, 512] bf16
-      const tvm::ffi::Optional<tvm::ffi::TensorView> lse,  // [T, H] fp32, natural log
-      const double sm_scale) {
+  run(const tvm::ffi::TensorView q_nope,   // [T, H, 512] bf16, unit inner stride
+      const tvm::ffi::TensorView q_rope,   // [T, H, 64] bf16, unit inner stride
+      const tvm::ffi::TensorView kv,       // [N, 656] uint8 fp8_ds_mla rows
+      const tvm::ffi::TensorView indices,  // [T, topk] int32, -1 = no key
+      const tvm::ffi::TensorView out,      // [T, H, 512] bf16
+      const tvm::ffi::TensorView lse,      // [T, H] fp32, natural log
+      const double sm_scale,
+      const int64_t store_lse) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -406,17 +390,17 @@ struct SparseMlaPrefillGfx950Kernel {
     RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
     // the index prefetch reads idx_row[topk - 1] before the tile loop
     RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
-    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512, "out dense");
-    RuntimeCheck(!lse.has_value() || lse.value().stride(0) == H, "lse dense");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
     if (T == 0) return;
     k::Params p{};
     p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    p.kv_rows = kv.size(0);
+    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
+    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
     p.out = static_cast<__bf16*>(out.data_ptr());
-    p.lse = lse.has_value() ? static_cast<float*>(lse.value().data_ptr()) : nullptr;
+    p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
     p.sqn_h = q_nope.stride(1);
     p.sqr_t = q_rope.stride(0);
@@ -424,10 +408,8 @@ struct SparseMlaPrefillGfx950Kernel {
     p.H = static_cast<int>(H);
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
-    p.store_lse = lse.has_value();
-    const auto kernel =
-        wide_rows(kv) ? k::sparse_mla_prefill_kernel<false, true> : k::sparse_mla_prefill_kernel<false, false>;
-    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(kernel, p);
+    p.store_lse = static_cast<int>(store_lse);
+    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(k::sparse_mla_prefill_kernel<false>, p);
   }
 
   // The same attention with each row's key tiles split over `splits` CTAs, then combined
@@ -438,10 +420,11 @@ struct SparseMlaPrefillGfx950Kernel {
       const tvm::ffi::TensorView kv,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView out,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> lse,
+      const tvm::ffi::TensorView lse,
       const tvm::ffi::TensorView part_acc,
       const tvm::ffi::TensorView part_ml,
       const double sm_scale,
+      const int64_t store_lse,
       const int64_t splits) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
@@ -457,8 +440,7 @@ struct SparseMlaPrefillGfx950Kernel {
     RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
     RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
     RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
-    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512, "out dense");
-    RuntimeCheck(!lse.has_value() || lse.value().stride(0) == H, "lse dense");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
     RuntimeCheck(splits >= 1, "at least one split");
     RuntimeCheck(part_acc.numel() >= T * splits * H * 512 && part_ml.numel() >= 2 * T * splits * H, "workspace");
     if (T == 0) return;
@@ -467,9 +449,10 @@ struct SparseMlaPrefillGfx950Kernel {
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    p.kv_rows = kv.size(0);
+    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
+    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
     p.out = static_cast<__bf16*>(out.data_ptr());
-    p.lse = lse.has_value() ? static_cast<float*>(lse.value().data_ptr()) : nullptr;
+    p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
     p.sqn_h = q_nope.stride(1);
     p.sqr_t = q_rope.stride(0);
@@ -477,16 +460,15 @@ struct SparseMlaPrefillGfx950Kernel {
     p.H = static_cast<int>(H);
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
-    p.store_lse = lse.has_value();
+    p.store_lse = static_cast<int>(store_lse);
     const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
     p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
     p.part_acc = static_cast<float*>(part_acc.data_ptr());
     p.part_m = static_cast<float*>(part_ml.data_ptr());
     p.part_l = p.part_m + T * splits * H;
     const DLDevice dev = q_nope.device();
-    const auto kernel =
-        wide_rows(kv) ? k::sparse_mla_prefill_kernel<true, true> : k::sparse_mla_prefill_kernel<true, false>;
-    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(kernel, p);
+    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+        k::sparse_mla_prefill_kernel<true>, p);
     LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
         k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
   }

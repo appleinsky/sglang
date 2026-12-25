@@ -162,9 +162,8 @@ def apply_rotary_pos_emb_qk(
     query: torch.Tensor,
     key: torch.Tensor,
     rotary_pos_emb: Sequence[torch.Tensor],
-    rotary_emb=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply RoPE using existing N-D tables, preserving unrotated channels."""
+    """Apply the exact native NeoX rotary kernel to Q/K together when possible."""
     native = native_rope_cache(query, key, rotary_pos_emb)
     if native is not None:
         from sgl_kernel import rotary_embedding
@@ -181,15 +180,6 @@ def apply_rotary_pos_emb_qk(
             True,
         )
         return query, key
-
-    if rotary_emb is not None and rotary_pos_emb[0].shape[0] == 1:
-        cos, sin = rotary_pos_emb[:2]
-        return rotary_emb(
-            query=query,
-            key=key,
-            cos=cos[0, :, 0, :],
-            sin=sin[0, :, 0, :],
-        )
 
     return (
         apply_rotary_pos_emb(query, rotary_pos_emb),

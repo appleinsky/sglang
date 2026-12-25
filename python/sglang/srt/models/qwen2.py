@@ -47,14 +47,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8_activation import (
-    DenseSiluAndMulQuant,
-    resolve_deepgemm_norm_quant_formats,
-)
-from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
-    can_run_silu_fp4_quant_fusion,
-    silu_and_mul_fp4_quant,
-)
+from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -70,10 +63,12 @@ from sglang.srt.model_loader.weight_utils import (
     kv_cache_scales_loader,
     supports_quantized_rl_reload,
 )
-from sglang.srt.models.utils import configure_eagle3_capture
+from sglang.srt.models.utils import (
+    can_run_silu_fp4_quant_fusion,
+    silu_and_mul_fp4_quant,
+)
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
-from sglang.srt.utils import is_cuda
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 Qwen2Config = None
 
@@ -133,15 +128,9 @@ class Qwen2MLP(nn.Module):
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):
                 x = silu_and_mul_fp4_quant(self, gate_up)
-            elif forward_batch is not None and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_extend()
-            ):
-                x = self.activation_quant.forward(
-                    gate_up,
-                    self.act_fn,
-                    self.down_proj,
-                    is_decode=forward_batch.forward_mode.is_decode(),
+            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
+                x = self.activation_quant.forward_decode(
+                    gate_up, self.act_fn, self.down_proj
                 )
             else:
                 x = self.act_fn(gate_up)
@@ -327,9 +316,6 @@ class Qwen2DecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
-        self._quant_formats_cache = (
-            None if (is_cuda() and get_platform().is_sm100) else ("", "")
-        )
 
     @classmethod
     def stage_facts(cls, config: Qwen2Config, layer_id: int):
@@ -338,7 +324,7 @@ class Qwen2DecoderLayer(nn.Module):
         with too (see make_layers). A subclass's attention read takes part."""
         return (
             declare_attn(read=cls._attn_readout(layer_id)),
-            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
+            declare_ffn(sparse=False, next_layer_sparse=False),
         )
 
     @classmethod
@@ -352,15 +338,9 @@ class Qwen2DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
-        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
-            self, forward_batch, positions
-        )
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture=capture_output,
-            **({"quant_format": attn_quant} if attn_quant else {}),
+            hidden_states, forward_batch, capture=capture_output
         )
         hidden_states = self.self_attn(
             positions=positions,
@@ -370,11 +350,7 @@ class Qwen2DecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            **({"quant_format": ffn_quant} if ffn_quant else {}),
-        )
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
@@ -462,6 +438,7 @@ class Qwen2Model(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -520,14 +497,6 @@ class Qwen2Model(nn.Module):
 
 
 class Qwen2ForCausalLM(nn.Module):
-    # Startup weight-loading overlap; a subclass does not inherit it.
-    supports_startup_weight_overlap = True
-
-    packed_modules_mapping = {
-        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
-        "gate_up_proj": ["gate_proj", "up_proj"],
-    }
-
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -681,13 +650,13 @@ class Qwen2ForCausalLM(nn.Module):
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                mapped_name = name.replace(weight_name, param_name)
+                name = name.replace(weight_name, param_name)
                 # Skip loading extra bias for GPTQ models.
-                if mapped_name.endswith(".bias") and mapped_name not in params_dict:
+                if name.endswith(".bias") and name not in params_dict:
                     continue
-                if mapped_name not in params_dict:
+                if name not in params_dict:
                     continue
-                param = params_dict[mapped_name]
+                param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 break
@@ -769,7 +738,16 @@ class Qwen2ForCausalLM(nn.Module):
         if not self.pp_group.is_last_rank:
             return
 
-        configure_eagle3_capture(self, layer_ids)
+        self.capture_aux_hidden_states = True
+        if layer_ids is None:
+            num_layers = self.config.num_hidden_layers
+            self.model.layers_to_capture = [
+                2,
+                num_layers // 2,
+                num_layers - 3,
+            ]  # Specific layers for EAGLE3 support
+        else:
+            self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
 EntryClass = Qwen2ForCausalLM

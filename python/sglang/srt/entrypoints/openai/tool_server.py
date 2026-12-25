@@ -176,8 +176,9 @@ class DemoToolServer(ToolServer):
 
     async def aclose(self):
         browser = self.tools.get("browser")
-        if browser is not None:
-            await browser.client.close()
+        exa_client = getattr(browser, "exa_client", None) if browser else None
+        if exa_client is not None:
+            await exa_client.close()
 
 
 class NativeToolServer(DemoToolServer):

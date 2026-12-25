@@ -10,9 +10,6 @@ from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import prepare_server_args
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
-from sglang.srt.utils.weight_page_cache_prefetch import (
-    maybe_start_weight_page_cache_prefetch,
-)
 
 suppress_noisy_warnings()
 
@@ -22,7 +19,6 @@ def run_server(server_args):
     # `prepare_server_args` returns raw input. Resolve it before any server
     # starts, so that its checks, among them that `--grpc-mode` requires
     # `--encoder-only`, run first.
-    maybe_start_weight_page_cache_prefetch(server_args)
     server_args.resolve_once()
     cfg = resolving_view(server_args)
 

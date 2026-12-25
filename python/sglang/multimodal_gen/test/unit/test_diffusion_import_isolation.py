@@ -20,7 +20,7 @@ assert get_quantization_config("auto-round") is AutoRoundConfig
 """
         for module in (
             "sglang.multimodal_gen.runtime.layers.linear",
-            "sglang.multimodal_gen.runtime.loader.weights.hub",
+            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils",
         ):
             with self.subTest(module=module):
                 completed = subprocess.run(

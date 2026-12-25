@@ -16,7 +16,6 @@ from sglang.kernels.ops.diffusion.norm.cutedsl_utils import (
     WARP_SIZE,
     to_fake_cute_args,
 )
-from sglang.srt.utils.custom_op import register_custom_op
 
 _COMPILE_CACHE = {}
 
@@ -265,7 +264,7 @@ def validate_gate(t: Union[torch.Tensor, int], B: int, S: int, D: int):
     validate_scale_shift(t, B, S, D)
 
 
-@register_custom_op(out_shape="x")
+@torch.library.custom_op("sglang::fused_norm_scale_shift", mutates_args=())
 def fused_norm_scale_shift(
     x: torch.Tensor,
     weight: Optional[torch.Tensor],
@@ -343,13 +342,15 @@ def fused_norm_scale_shift(
         raise ValueError('norm_type must be one of "layer" and "rms"')
 
 
-def _fused_scale_residual_norm_scale_shift_fake(
-    residual, x, gate, weight, bias, scale, shift, norm_type, eps=1e-5
-):
-    return x.new_empty(x.shape), x.new_empty(x.shape)
+@fused_norm_scale_shift.register_fake
+def _fused_norm_scale_shift_fake(x, weight, bias, scale, shift, norm_type, eps=1e-5):
+    y = x.new_empty(x.shape)
+    return y
 
 
-@register_custom_op(fake_impl=_fused_scale_residual_norm_scale_shift_fake)
+@torch.library.custom_op(
+    "sglang::fused_scale_residual_norm_scale_shift", mutates_args=()
+)
 def fused_scale_residual_norm_scale_shift(
     residual: torch.Tensor,
     x: torch.Tensor,
@@ -437,3 +438,12 @@ def fused_scale_residual_norm_scale_shift(
         return y, resi_out
     else:
         raise ValueError('norm_type must be one of "layer" and "rms"')
+
+
+@fused_scale_residual_norm_scale_shift.register_fake
+def _fused_scale_residual_norm_scale_shift_fake(
+    residual, x, gate, weight, bias, scale, shift, norm_type, eps=1e-5
+):
+    y = x.new_empty(x.shape)
+    residual_out = x.new_empty(x.shape)
+    return y, residual_out

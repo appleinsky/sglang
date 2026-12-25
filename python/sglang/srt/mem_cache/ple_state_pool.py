@@ -5,16 +5,13 @@ so every slot lifecycle event carries them along."""
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Tuple
+from typing import Any, List, Optional, Protocol, Tuple
 
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-
-if TYPE_CHECKING:
-    from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 
 # State layer IDs are serialized as uint32 by the disaggregation protocols.
 # Reserve the largest value for PLE's request-wide N-gram state, which is not
@@ -54,11 +51,9 @@ class ShortConvPool:
         spec_state_size: int = 0,
         enable_memory_saver: bool = False,
         speculative_num_draft_tokens: Optional[int] = None,
-        slot_backing: Optional[SlotStateVmmOwner] = None,
     ):
         self.size = size
         self.device = device
-        self._slot_backing = slot_backing
         self.layer_map = {layer_id: i for i, layer_id in enumerate(layer_ids)}
         self.conv_state = None
         self.intermediate_conv_state = None
@@ -79,11 +74,10 @@ class ShortConvPool:
                 else nullcontext()
             ),
         ):
-            conv_shape = (len(layer_ids), size + 1) + state_shape
-            self.conv_state = (
-                torch.zeros(size=conv_shape, dtype=dtype, device=device)
-                if slot_backing is None
-                else slot_backing.alloc(conv_shape, dtype, slot_dim=1)
+            self.conv_state = torch.zeros(
+                size=(len(layer_ids), size + 1) + state_shape,
+                dtype=dtype,
+                device=device,
             )
             if speculative_num_draft_tokens is not None:
                 self.intermediate_conv_state = torch.zeros(
@@ -101,12 +95,6 @@ class ShortConvPool:
     def enabled(self) -> bool:
         return self.conv_state is not None
 
-    def finalize_slots(self, size: int) -> None:
-        """Serve ``size`` slots once the backing owner backed them."""
-        if self.conv_state is not None and self._slot_backing is not None:
-            self.conv_state = self._slot_backing.live_view(self.conv_state)
-        self.size = size
-
     def layer_cache(self, layer_id: int) -> torch.Tensor:
         assert self.conv_state is not None
         assert layer_id in self.layer_map
@@ -119,9 +107,8 @@ class ShortConvPool:
         return self.intermediate_conv_state[self.layer_map[layer_id]]
 
     def clear(self):
-        # Deliberate no-op: flush_cache() can run while GPU_MEMORY_TYPE_KV_CACHE is
-        # paused, and conv_state lives under that tag; reset_slots owns per-slot init.
-        pass
+        if self.conv_state is not None:
+            self.conv_state.zero_()
 
     # SlotIndexedState: slot is dim 1, behind the layer dim.
 
@@ -167,10 +154,8 @@ class NGramPool:
         spec_state_size: int = 0,
         enable_memory_saver: bool = False,
         speculative_num_draft_tokens: Optional[int] = None,
-        slot_backing: Optional[SlotStateVmmOwner] = None,
     ):
         self.size = size
-        self._slot_backing = slot_backing
         self.context_len = context_len
         self.eos_token_id = eos_token_id
         self.device = device
@@ -193,20 +178,11 @@ class NGramPool:
                 else nullcontext()
             ),
         ):
-            self.context = (
-                torch.full(
-                    (size + 1, context_len),
-                    eos_token_id,
-                    dtype=torch.long,
-                    device=device,
-                )
-                if slot_backing is None
-                else slot_backing.alloc(
-                    (size + 1, context_len),
-                    torch.long,
-                    slot_dim=0,
-                    fill=eos_token_id,
-                )
+            self.context = torch.full(
+                (size + 1, context_len),
+                eos_token_id,
+                dtype=torch.long,
+                device=device,
             )
             if speculative_num_draft_tokens is not None:
                 self.intermediate_context = torch.full(
@@ -219,12 +195,6 @@ class NGramPool:
     @property
     def enabled(self) -> bool:
         return self.context is not None
-
-    def finalize_slots(self, size: int) -> None:
-        """Serve ``size`` slots once the backing owner backed them."""
-        if self.context is not None and self._slot_backing is not None:
-            self.context = self._slot_backing.live_view(self.context)
-        self.size = size
 
     def get_context(self, indices: torch.Tensor) -> torch.Tensor:
         assert self.context is not None
@@ -252,9 +222,8 @@ class NGramPool:
                 ] = context
 
     def clear(self):
-        # Deliberate no-op: see ShortConvPool.clear(). reset_slots restores the EOS
-        # fill per slot.
-        pass
+        if self.context is not None:
+            self.context.fill_(self.eos_token_id)
 
     # SlotIndexedState: slot is dim 0, no layer dim.
 

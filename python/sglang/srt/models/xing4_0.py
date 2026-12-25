@@ -250,7 +250,6 @@ class Xing4_0DecoderLayer(nn.Module):
         alt_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
-        self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config
 
@@ -499,7 +498,7 @@ class Xing4_0DecoderLayer(nn.Module):
         state.hidden_states_after_comm_pre_attn = self.attn_boundary.prepare(
             hidden_states, forward_batch
         )
-        if self.moe_a2a_backend.is_mori():
+        if get_moe_a2a_backend().is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
             dict(
@@ -764,13 +763,7 @@ class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 processed_weights.append((name, loaded_weight))
 
         params_dict = dict(self.named_parameters())
-        from sglang.srt.model_loader.auto_loader import filter_pp_weights
         from sglang.srt.model_loader.weight_utils import default_weight_loader
-
-        if self.pp_group.world_size > 1:
-            # PP stages own a layer subset. Without PP the filter would also
-            # swallow layer ids past the last layer, which must stay an error.
-            hc_weights = filter_pp_weights(hc_weights, self.start_layer, self.end_layer)
 
         for name, loaded_weight in hc_weights:
             if name in params_dict:

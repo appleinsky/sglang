@@ -567,13 +567,8 @@ void cutlass_int8_scaled_mm_sm90(
     };
   }
 
-  const auto workspace_size = gemm_op.get_workspace_size(args);
-  torch::Tensor workspace;
-  void* workspace_ptr = nullptr;
-  if (workspace_size != 0) {
-    workspace = torch::empty(workspace_size, torch::TensorOptions().dtype(torch::kUInt8).device(mat_a.device()));
-    workspace_ptr = workspace.data_ptr();
-  }
+  auto workspace = torch::empty(
+      gemm_op.get_workspace_size(args), torch::TensorOptions().dtype(torch::kUInt8).device(mat_a.device()));
 
   auto stream = at::cuda::getCurrentCUDAStream(mat_a.get_device());
 
@@ -583,7 +578,7 @@ void cutlass_int8_scaled_mm_sm90(
       "gemm cannot implement, error: ",
       cutlassGetStatusString(can_implement));
 
-  auto status = gemm_op(args, workspace_ptr, stream);
+  auto status = gemm_op(args, workspace.data_ptr(), stream);
   TORCH_CHECK(status == cutlass::Status::kSuccess, "gemm executioin failed, error: ", cutlassGetStatusString(status));
 }
 

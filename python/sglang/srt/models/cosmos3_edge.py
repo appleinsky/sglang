@@ -38,16 +38,14 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
     pad_mm_tokens,
-    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.arcee import ArceeForCausalLM
 from sglang.srt.models.siglip2 import Siglip2Model
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.modality import MultimodalInputFormat
-from sglang.srt.runtime_context import should_skip_vision_tower
 
 
 class Cosmos3EdgeVisionProjector(nn.Module):
@@ -135,7 +133,6 @@ class Cosmos3EdgeVisionProjector(nn.Module):
 
 
 class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
-    vision_weight_prefixes = ("visual.", "projector.")
     # Multimodal serving needs both text and vision subfolders. In
     # --language-model-only mode __init__ narrows this instance attribute to the
     # transformer shards so the vision files are not downloaded or loaded.
@@ -182,10 +179,9 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
         prefix: str = "",
     ) -> None:
         self.language_model_only = bool(getattr(config, "language_model_only", False))
-        self._skip_vision = should_skip_vision_tower(config)
         self.allow_patterns_overrides = (
             ["transformer/*.safetensors"]
-            if self._skip_vision
+            if self.language_model_only
             else ["[tv]*er/*.safetensors"]
         )
 
@@ -201,10 +197,7 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
         self.image_token_id = getattr(config, "image_token_id", None)
         self.video_token_id = getattr(config, "video_token_id", None)
 
-        if self._skip_vision:
-            self.visual = None
-            self.projector = None
-        else:
+        if not self.language_model_only:
             self.visual = Siglip2Model(
                 config=config.vision_config,
                 quant_config=quant_config,
@@ -342,9 +335,10 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
         return pixel_values_packed, spatial_shapes_cpu, cu_seqlens, max_seqlen
 
     def _get_visual_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        visual = require_vision_tower(self.visual, type(self).__name__)
+        if self.language_model_only:
+            raise RuntimeError("Cosmos3-Edge was loaded with --language-model-only.")
         if not items:
-            return torch.empty(0, device=visual.device, dtype=visual.dtype)
+            return torch.empty(0, device=self.visual.device, dtype=self.visual.dtype)
 
         if any(
             item.format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING for item in items
@@ -408,15 +402,6 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     for i, seq_len in enumerate(forward_batch.extend_seq_lens_cpu)
                     if forward_batch.mm_inputs[i] is not None
                 ]
-                owner_rids = (
-                    None
-                    if forward_batch.rids is None
-                    else [
-                        rid
-                        for i, rid in enumerate(forward_batch.rids)
-                        if forward_batch.mm_inputs[i] is not None
-                    ]
-                )
                 input_embeds, _ = embed_mm_inputs(
                     mm_inputs_list=mm_inputs_list,
                     extend_prefix_lens=extend_prefix_lens,
@@ -424,7 +409,6 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     input_ids=input_ids,
                     input_embedding=self.get_input_embeddings(),
                     multimodal_model=self,
-                    owner_rids=owner_rids,
                 )
 
                 for mm_input in mm_inputs_list:
@@ -507,24 +491,20 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
         projector_weights = []
 
         for name, loaded_weight in weights:
-            if self._skip_vision and name.removeprefix("model.").startswith(
-                self.vision_weight_prefixes
-            ):
-                continue
             if name.startswith("model.visual."):
-                visual_weights.append(
-                    (name.replace("model.visual.", "vision_model.", 1), loaded_weight)
-                )
+                if not self.language_model_only:
+                    new_name = name.replace("model.visual.", "vision_model.", 1)
+                    visual_weights.append((new_name, loaded_weight))
             elif name.startswith("model.projector."):
-                projector_weights.append(
-                    (name.replace("model.projector.", "projector.", 1), loaded_weight)
-                )
+                if not self.language_model_only:
+                    new_name = name.replace("model.projector.", "projector.", 1)
+                    projector_weights.append((new_name, loaded_weight))
             else:
                 text_weights.append((name, loaded_weight))
 
         super().load_weights(self.hf_to_sglang_mapper.apply(text_weights))
 
-        if self._skip_vision:
+        if self.language_model_only:
             return
 
         self.visual.load_weights(visual_weights)

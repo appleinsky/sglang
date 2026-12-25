@@ -19,12 +19,8 @@ from typing import Callable, FrozenSet, Optional, Tuple, Union
 import msgspec
 import torch
 
-from sglang.srt.layers.layer_boundary.layout import (
-    CpTransportPolicy,
-    Layout,
-    SumGroup,
-    TokenAxis,
-)
+from sglang.srt.distributed import GroupCoordinator
+from sglang.srt.layers.layer_boundary.layout import Layout, SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.output import OutputTransform, SumImplementation
 from sglang.srt.layers.layer_boundary.residual import ResidualReadout, ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
@@ -173,8 +169,6 @@ class EdgeContract(msgspec.Struct, frozen=True):
     # The capability arriving from another layer, not its update object.
     arriving_plain_add: Optional[bool] = None
     arrives_written: bool = False
-    # All CP variant edges carry the scope policy, even without CP movement.
-    cp_policy: Optional[CpTransportPolicy] = None
 
 
 class FfnInputFusion(msgspec.Struct, frozen=True):
@@ -227,12 +221,13 @@ class CpMoves(msgspec.Struct, frozen=True):
     chosen once for the kind of prefill CP: ``gather`` gathers the FFN input
     after each rank has completed its own block, ``take_back`` returns this
     rank's block of a complete output, and ``reduce_scatter``, where there is
-    one, completes a sum left over the ranks named by the edge policy and
+    one, completes a sum left over the ranks of ``reduce_scatter_group()`` and
     returns the block in the same collective."""
 
     gather: Callable
     take_back: Callable
     reduce_scatter: Optional[Callable] = None
+    reduce_scatter_group: Optional[Callable[[], GroupCoordinator]] = None
 
 
 class EntryPath(msgspec.Struct, frozen=True):

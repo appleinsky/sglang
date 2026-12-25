@@ -10,9 +10,6 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
-from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
-)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
@@ -20,11 +17,13 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.sampling.sampling_batch_info import adjusts_logits
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     run_eagle_verify,
@@ -80,6 +79,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self.uno_lora_id = self.model_runner.uno_lora_id
         self.device = target_worker.device
 
+        self.enable_overlap = not get_schedule().disable_overlap_schedule
         configured_topk = int(get_spec().speculative_eagle_topk or 1)
         self.tree_mode = configured_topk > 1
         # Linear UNO stores F in speculative_num_draft_tokens.  Tree UNO reuses
@@ -196,9 +196,6 @@ class UnoWorkerV2(BaseSpecWorker):
 
         return None
 
-    def cuda_graph_runners(self) -> list:
-        return [self._uno_draft_cuda_graph_runner]
-
     @property
     def draft_worker(self):
         # Both passes use the target runner and its KV pool.
@@ -252,10 +249,10 @@ class UnoWorkerV2(BaseSpecWorker):
         if sampling_info is None:
             raise RuntimeError("UNO requires sampling metadata.")
 
-        if sampling_info.facts.need_min_p:
+        if sampling_info.need_min_p_sampling:
             raise NotImplementedError("UNO does not support min-p sampling.")
 
-        if sampling_info.facts.edits_logits:
+        if adjusts_logits(sampling_info, has_grammar=batch.has_grammar):
             raise NotImplementedError(
                 "UNO does not support logit adjustments (grammar, penalties, "
                 "logit bias, custom logit processors, or watermarks)."
@@ -506,7 +503,7 @@ class UnoWorkerV2(BaseSpecWorker):
         )
 
         sampling_info = batch.sampling_info
-        if sampling_info.facts.all_greedy:
+        if sampling_info.is_all_greedy:
             clean_root_tokens = torch.argmax(
                 draft_logits[:, 0, :],
                 dim=-1,
@@ -684,7 +681,7 @@ class UnoWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
         sampling_info = batch.sampling_info
-        all_greedy = sampling_info.facts.all_greedy
+        all_greedy = sampling_info.is_all_greedy
         max_top_k = draft_state.max_top_k
         uniform_top_k_value = draft_state.uniform_top_k_value
         draft_result, candidates = self._run_draft_block(
@@ -768,7 +765,9 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
+        grammar_barrier=None,
     ) -> GenerationBatchResult:
+        del grammar_barrier
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:

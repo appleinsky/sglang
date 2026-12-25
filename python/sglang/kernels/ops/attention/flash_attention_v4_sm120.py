@@ -12,11 +12,9 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     get_forward_arch,
     resolve_runtime_policy,
-    try_cached_paged,
+    try_cached_paged_decode,
 )
-
-# The frozen copy's wrapper (main's): the synced forward does not call the fa4_sm120 kernels.
-from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+from sglang.kernels.ops.attention.flash_attention_v4 import (
     _flash_attn_import_error,
     _flash_attn_varlen_func,
     _maybe_contiguous,
@@ -267,7 +265,7 @@ def flash_attn_with_kvcache(
         cu_seqlens_q, cache_seqlens, page_table = [
             _maybe_contiguous(t) for t in (cu_seqlens_q, cache_seqlens, page_table)
         ]
-        fast_result = try_cached_paged(
+        fast_result = try_cached_paged_decode(
             arch=forward_arch,
             q=q,
             k=k_cache,

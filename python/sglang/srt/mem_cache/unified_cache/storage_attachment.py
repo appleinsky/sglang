@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.arg_groups.kv_shard_hook import kv_shard_storage_backend_supported
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.buffer_mode.pipeline import validate_buffer_only_stack
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -29,12 +31,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
-
-
-def _publishes_kv_events(controller) -> bool:
-    backend = controller.storage_backend
-    return backend is not None and backend.publishes_kv_events
-
 
 # Kept in sync with the server-args choices; validated here so an admin request
 # carrying a bad policy is rejected before it can touch the controller.
@@ -92,6 +88,15 @@ class StorageAttachment:
                 False,
                 "HiCache is not initialized (no cache controller); "
                 "launch with --enable-hierarchical-cache to attach a backend.",
+            )
+        if page_interleave_shard_size(
+            cache.token_to_kv_pool_allocator
+        ) > 1 and not kv_shard_storage_backend_supported(storage_backend):
+            # Runtime attach bypasses kv_shard_hook.py's startup validation.
+            return (
+                False,
+                "--enable-kv-cache-sharding does not support a HiCache storage "
+                "backend yet.",
             )
 
         # Write-back can retain auxiliary host rows without FULL, or backed
@@ -185,29 +190,6 @@ class StorageAttachment:
             )
             return False, f"Failed to attach storage backend '{storage_backend}': {e}"
 
-        if _publishes_kv_events(controller):
-            # The KV event topic and router sources are fixed at scheduler start;
-            # a failed rollback leaves it attached but silent (no launch-time reducer).
-            (
-                cache.prefetch_stop_policy,
-                controller.write_policy,
-                cache.write_through_threshold,
-                cache.is_write_back,
-            ) = original_policies
-            rejected = (
-                f"Storage backend '{storage_backend}' publishes KV events and "
-                "must be configured when launching the worker"
-            )
-            try:
-                controller.detach_storage_backend()
-            except Exception as e:
-                logger.exception("Failed to detach a rejected storage backend.")
-                return False, (
-                    f"{rejected}; detaching it failed ({e}), so it is still "
-                    "attached. Retry the detach."
-                )
-            return False, f"{rejected}."
-
         self.apply_runtime_config(
             storage_backend=storage_backend,
             prefetch_threshold=prefetch_threshold,
@@ -223,11 +205,8 @@ class StorageAttachment:
         cache.storage_existence_cache.clear()
         return True, "Attached HiCache storage backend successfully."
 
-    def detach(self, *, shutdown: bool = False) -> tuple[bool, str]:
+    def detach(self) -> tuple[bool, str]:
         """Disable the storage backend at runtime.
-
-        A backend that publishes KV events is detached only at ``shutdown``:
-        its residency stream lives as long as the worker.
 
         The caller must ensure there are no running or queued requests. Ordering
         matters and is the reason this is not just ``controller.detach()``:
@@ -245,11 +224,6 @@ class StorageAttachment:
         controller = cache.cache_controller
         if controller is None:
             return False, "HiCache storage backend is not initialized."
-        if not shutdown and cache.storage_kv_events_enabled:
-            return False, (
-                "The storage backend publishes KV events for the worker's "
-                "lifetime; restart the worker to change or detach it."
-            )
 
         try:
             cache.drain_storage_control_queues_local()
@@ -282,7 +256,7 @@ class StorageAttachment:
         """
         try:
             if self._cache.enable_storage:
-                self.detach(shutdown=True)
+                self.detach()
         except Exception:
             logger.exception("Failed to detach storage backend on process shutdown.")
 
@@ -330,12 +304,7 @@ class StorageAttachment:
                 )
 
         cache.enable_storage = enable_storage
-        # Sharded storage needs a full page to choose and allocate its owner.
-        cache.prefetch_threshold = (
-            max(prefetch_threshold, cache.page_size)
-            if enable_storage and cache._uses_sharded_storage()
-            else prefetch_threshold
-        )
+        cache.prefetch_threshold = prefetch_threshold
         cache.prefetch_timeout_base = prefetch_timeout_base
         cache.prefetch_timeout_per_page = (
             cache.page_size / 1024 * prefetch_timeout_per_ki_token

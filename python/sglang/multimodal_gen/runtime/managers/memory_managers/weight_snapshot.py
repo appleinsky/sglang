@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
     HostPinBudget,
     host_copies_would_not_fit,
 )

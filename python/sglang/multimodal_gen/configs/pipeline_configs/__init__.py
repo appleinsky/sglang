@@ -47,9 +47,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
     LingBotVideoMoEPipelineConfig,
 )
-from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
-    LingBotVLA2PipelineConfig,
-)
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
     LingBotWorldV2CausalDMDConfig,
@@ -78,6 +75,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.stablediffusion3 import (
     StableDiffusion3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+    SelfForcingWanT2V480PConfig,
     Wan2_2_S2V_14B_Config,
     WanI2V480PConfig,
     WanI2V720PConfig,
@@ -119,13 +117,13 @@ __all__ = [
     "WanT2V720PConfig",
     "WanI2V720PConfig",
     "Wan2_2_S2V_14B_Config",
+    "SelfForcingWanT2V480PConfig",
     "ZImagePipelineConfig",
     "LTX2PipelineConfig",
     "LTX23PipelineConfig",
     "LingBotWorldCausalDMDConfig",
     "LingBotWorldV2CausalDMDConfig",
     "LingBotVideoMoEPipelineConfig",
-    "LingBotVLA2PipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
 ]

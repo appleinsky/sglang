@@ -14,7 +14,6 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_max_padding,
     mask_dp_pad_moe_topk_ids,
-    mask_zero_hidden_moe_topk_ids,
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -30,10 +29,9 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
-_MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike
@@ -50,13 +48,6 @@ try:
 except ImportError:
     fp4_quantize_flashinfer = None
     nvfp4_block_scale_interleave_flashinfer = None
-
-
-class GatheredMxfp8Scale(NamedTuple):
-    """pre_quant_input whose ``hidden_states`` are already MXFP8 (fp8) rows: their
-    group-32 e8m0 scales, carried as ``hidden_states_scale``."""
-
-    scale: torch.Tensor
 
 
 class StandardDispatchOutput(NamedTuple):
@@ -82,9 +73,6 @@ class StandardCombineInput(NamedTuple):
     """Standard combine input."""
 
     hidden_states: torch.Tensor
-    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
-    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
-    route_index: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -127,8 +115,6 @@ class StandardDispatcher(BaseDispatcher):
             backend is not None and backend.is_flashinfer_cutlass()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
-        # Decided once for the layer this dispatcher is built for.
-        self.fp4_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
         self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
         if (
             self.moe_ep_size > 1
@@ -189,7 +175,7 @@ class StandardDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
 
-        needs_dp_allgather = self.fp4_allgather
+        needs_dp_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
         use_fp4_payload = (
             needs_dp_allgather
             and self.enable_flashinfer_cutlass_moe
@@ -271,18 +257,6 @@ class StandardDispatcher(BaseDispatcher):
                     .to(torch.int32)
                     .to(device="cuda")
                 )
-            if (
-                self.use_aiter_moe_runner
-                and _MASK_DP_PAD_TOPK_HIP
-                and is_dp_max_padding()
-                and TopKOutputChecker.format_is_standard(topk_output)
-            ):
-                # Any routed id outside this rank's local range is masked off by
-                # expert_mask_gpu; aiter's sort reads the mask unchecked, so -1 is unsafe.
-                pad_id = 0 if self.moe_ep_rank > 0 else self.num_local_routed_experts
-                mask_zero_hidden_moe_topk_ids(
-                    hidden_states, topk_output.topk_ids, pad_id
-                )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):
                     topk_ids_local = _map_topk_ids_to_local_experts(
@@ -305,8 +279,8 @@ class StandardDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
-        hidden_states = combine_input.hidden_states
-        if self.fp4_allgather:
+        (hidden_states,) = combine_input
+        if should_use_flashinfer_cutlass_moe_fp4_allgather():
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,

@@ -5,13 +5,11 @@ import signal
 import sys
 import time
 import unittest
-import warnings
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.multimodal_gen.runtime import launch_server as ls
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.entrypoints import launch_server as ls
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
 
 
@@ -65,15 +63,12 @@ class _FakeProcess:
 class TestLaunchServerShutdown(unittest.TestCase):
     def test_pool_failure_releases_previously_started_roles(self):
         args = SimpleNamespace(
-            host="0.0.0.0",
+            host="127.0.0.1",
             enable_metrics=False,
             scheduler_port=15000,
-            scheduler_endpoint="tcp://127.0.0.1:15000",
             disagg_dispatch_policy="round_robin",
             disagg_timeout=30,
-            for_disagg_role=lambda role, **overrides: SimpleNamespace(
-                numa_node=None, **overrides
-            ),
+            for_disagg_role=lambda role, **overrides: SimpleNamespace(**overrides),
         )
         for failure in ("later_role", "router"):
             workers = [_FakeProcess() for _ in range(3)]
@@ -88,7 +83,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 patch.object(ls, "_find_available_port", side_effect=lambda port: port),
                 patch.object(ls, "_start_scheduler_processes", side_effect=starts),
                 patch.object(ls, "resolve_sampling_params_cls"),
-                patch.object(ls, "DiffusionServer", return_value=router) as server,
+                patch.object(ls, "DiffusionServer", return_value=router),
             ):
                 with self.assertRaises(RuntimeError):
                     ls.launch_pool_disagg_server(args, [[0]], [[1]], [[0]])
@@ -96,11 +91,6 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     self.assertTrue(worker.terminated and worker.killed)
                 if failure == "router":
                     router.stop.assert_called_once()
-                    for role in ("encoder", "denoiser", "decoder"):
-                        endpoints = server.call_args.kwargs[f"{role}_work_endpoints"]
-                        self.assertTrue(endpoints[0].startswith("tcp://127.0.0.1:"))
-                        result = server.call_args.kwargs[f"{role}_result_endpoint"]
-                        self.assertTrue(result.startswith("tcp://127.0.0.1:"))
 
     @unittest.skipUnless(sys.platform == "linux", "uses CPU-only fork and SIGALRM")
     def test_startup_waits_for_all_ranks_and_cleans_up_failures(self):
@@ -108,13 +98,6 @@ class TestLaunchServerShutdown(unittest.TestCase):
 
         def timed_out(*_):
             raise TimeoutError("startup did not notice a failed peer")
-
-        numa_spawns = []
-
-        @contextmanager
-        def record_numa_spawn(numa_node, gpu_id):
-            numa_spawns.append((numa_node, gpu_id))
-            yield
 
         for outcome in (
             "ready",
@@ -146,7 +129,6 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 with (
                     self.subTest(outcome=outcome),
                     patch.object(ls, "bootstrap_scheduler_process", _startup_worker),
-                    patch.object(ls, "spawn_on_gpu_numa_node", record_numa_spawn),
                     patch.object(
                         ls.mp,
                         "get_context",
@@ -160,16 +142,13 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         SimpleNamespace(outcome=outcome)
                     )
                     if outcome == "ready":
-                        numa_spawns.clear()
                         self.assertEqual(
                             ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r", numa_node=[0, 1]
+                                payload, [(3, 10), (4, 11)], "test-r"
                             ),
                             processes,
                         )
                         self.assertTrue(all(p.is_alive() for p in processes))
-                        # Each rank starts on its own GPU's NUMA node.
-                        self.assertEqual(numa_spawns, [([0, 1], 3), ([0, 1], 4)])
                     else:
                         error = {
                             "spawn_error": OSError,
@@ -203,7 +182,6 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 with (
                     patch.object(ls, "init_diffusion_tracing"),
                     patch.object(ls, "set_global_server_args"),
-                    patch.object(ls, "configure_media_url_policy"),
                     patch.object(ls, "create_app"),
                     patch.object(ls.uvicorn, "run") as run,
                 ):
@@ -256,28 +234,6 @@ class TestLaunchServerShutdown(unittest.TestCase):
         scheduler_client.assert_not_called()
         self.assertFalse(process.terminated)
         self.assertFalse(process.killed)
-
-    def test_legacy_launch_pool_disagg_server_import_is_deprecated_shim(self):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", DeprecationWarning)
-            from sglang.multimodal_gen.runtime.launch_server import (
-                launch_pool_disagg_server,
-            )
-
-        self.assertIs(launch_pool_disagg_server, ls.launch_pool_disagg_server)
-        self.assertTrue(
-            any(
-                issubclass(w.category, DeprecationWarning)
-                and "sglang.multimodal_gen.runtime.entrypoints.launch_server"
-                in str(w.message)
-                for w in caught
-            ),
-            f"Expected DeprecationWarning pointing to entrypoints.launch_server, got: {caught}",
-        )
-        with self.assertRaises(ImportError):
-            from sglang.multimodal_gen.runtime.launch_server import (  # noqa: F401
-                _nonexistent_symbol,
-            )
 
 
 if __name__ == "__main__":

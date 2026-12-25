@@ -35,15 +35,11 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.kimi_vl_moonvit import MoonVitPretrainedModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.sampling.custom_logit_processor import (
-    CustomLogitProcessor,
-    output_ids_with_uncommitted,
-)
+from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +161,13 @@ class LocateAnythingForConditionalGeneration(nn.Module):
         }
 
         # Qwen2 packs qkv / gate-up; apply the same shard mapping for the LM part.
-        stacked_params_mapping = LLAMA_STACKED_MAPPING.mappings
+        stacked_params_mapping = [
+            (".qkv_proj", ".q_proj", "q"),
+            (".qkv_proj", ".k_proj", "k"),
+            (".qkv_proj", ".v_proj", "v"),
+            (".gate_up_proj", ".gate_proj", 0),
+            (".gate_up_proj", ".up_proj", 1),
+        ]
 
         tie_word_embeddings = getattr(
             self.config.text_config, "tie_word_embeddings", False
@@ -306,8 +308,6 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
     no-ops — both must be present together.
     """
 
-    supports_uncommitted_output_ids = True
-
     @classmethod
     def build_sampling_params(cls, config: "LocateAnythingConfig") -> Dict[str, Any]:
         """Build the two request fields needed to enable constrained decoding.
@@ -361,7 +361,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
             # <box>: a closed <box>...</box> in a few-shot / multi-turn prompt is
             # harmless (last_open finds no open box here), but an unclosed <box>
             # left dangling in the prompt would not be constrained.
-            output_ids = list(output_ids_with_uncommitted(req, params))
+            output_ids = list(req.output_ids)
 
             # Find the last box_start; if a box_end follows it, no box is open.
             try:

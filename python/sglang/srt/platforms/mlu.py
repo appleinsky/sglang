@@ -70,7 +70,7 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
 
     capabilities = PlatformCapabilities(
         supports_triton=True,
-        graph_capture=True,
+        graph_capture=False,
         piecewise_graph=False,
         hicache_device_kernels=False,
         supports_pynccl=False,
@@ -92,10 +92,6 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
             )
 
             return MLUMHATokenToKVPool
-        if kind == "dsa":
-            from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
-
-            return MLUDSATokenToKVPool
         if kind == "mla":
             from sglang.srt.hardware_backend.mlu.memory_pool import (
                 MLUMLATokenToKVPool,
@@ -103,9 +99,3 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
 
             return MLUMLATokenToKVPool
         return None
-
-    def get_torch_profiler_activity_str(self) -> str:
-        return "MLU"
-
-    def get_torch_profiler_activity(self):
-        return torch.profiler.ProfilerActivity.MLU

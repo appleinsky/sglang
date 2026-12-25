@@ -36,9 +36,9 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     FlashinferA2ADispatchType,
     get_flashinfer_a2a_dispatch_type,
-    uses_speculative_a2a_workspace,
 )
 from sglang.srt.runtime_context import (
+    get_flags,
     get_forward,
     get_parallel,
     max_prefill_buffer_tokens,
@@ -217,7 +217,7 @@ class FlashinferDispatcher(BaseDispatcher):
         a2a_config = NVLinkOneSidedConfig(
             comm_backend=TorchDistributedCommBackend(group)
         )
-        is_speculative_model = uses_speculative_a2a_workspace()
+        is_speculative_model = get_flags().moe.speculative_context
 
         def make_moe_a2a(namespace: _WorkspaceNamespace) -> NVLinkOneSidedAlltoAll:
             params = MoEEpCommParams(
@@ -405,13 +405,7 @@ class FlashinferDispatcher(BaseDispatcher):
             if x.shape[0] > 0:
                 from flashinfer import mxfp8_quantize
 
-                from sglang.srt.layers.quantization.batch_invariant_quant import (
-                    use_flashinfer_bi_quantizers,
-                )
-
-                x, x_sf = mxfp8_quantize(
-                    x, False, batch_invariant=use_flashinfer_bi_quantizers(x.device)
-                )
+                x, x_sf = mxfp8_quantize(x, False)
                 x_sf = x_sf.view(torch.uint8).reshape(
                     x.shape[0], self.hidden_size // 32
                 )

@@ -7,7 +7,6 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
@@ -253,7 +252,10 @@ def ar_sconv_norm_fusable(
     consuming layer/tail -- it is a pure function of per-forward state."""
     if not is_cuda():
         return False
-    if not envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
+    if not (
+        envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
+        and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM.get()
+    ):
         return False
     if get_exec().comm.enable_scattered_sconv:
         # The decode {AR -> sconv -> norm} fusion is full-width; under scattered
@@ -264,9 +266,6 @@ def ar_sconv_norm_fusable(
         max_tokens = _INKLING_AR_FUSED_MAX_TOKENS
     elif fm.is_target_verify():
         max_tokens = _INKLING_AR_FUSED_MAX_TOKENS_VERIFY
-        # Its window saves are 16-byte stores; the unfused chain writes any layout.
-        if not get_attn_backend().sconv_intermediate_windows_aligned(16):
-            return False
     else:
         return False
     comm = group.torch_symm_mem_comm
@@ -341,7 +340,6 @@ def ar_sconv_norm_fused(
             activation=sconv.activation,
             use_residual=sconv.use_residual,
             shared=shared,
-            inter_rows=sconv.verify_scratch_rows(forward_batch),
         )
     else:
         sconv_cache, cache_indices, cache_mask, conv_weight = (
@@ -452,7 +450,7 @@ def symm_mem_all_reduce(
         comm is not None
         and not comm.disabled
         and group.world_size in _INKLING_AR_WORLD_SIZES
-        and comm.fits_buffer(input)
+        and comm.should_torch_symm_mem_allreduce(input)
     ):
         n = input.numel()
         num_tokens = input.shape[0] if input.dim() >= 2 else n

@@ -34,9 +34,6 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
 
-    DFLY_ACCEPT_GREEDY = 18
-    DFLY_ACCEPT_SAMPLE = 19
-
     @property
     def slug(self) -> str:
         return self.name.lower().replace("_", "-")
@@ -54,7 +51,6 @@ _RNG = frozenset(
         SpecTpSyncSite.DFLASH_SELECTOR,
         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
         SpecTpSyncSite.DFLASH_TARGET,
-        SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
     }
 )
 
@@ -138,11 +134,6 @@ class SpecTpSync:
                 "Speculative TP sync broadcasts %s.",
                 [f"{int(s)}:{s.slug}" for s in sorted(sites)] or "no site",
             )
-
-    def require(self, *sites: SpecTpSyncSite) -> None:
-        """Enable broadcasts required by the model's TP execution."""
-        if self._tp_group.world_size > 1:
-            self._sites = self._sites.union(sites)
 
     def enabled(self, site: SpecTpSyncSite) -> bool:
         return site in self._sites

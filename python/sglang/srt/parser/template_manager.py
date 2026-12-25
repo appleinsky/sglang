@@ -339,10 +339,7 @@ class TemplateManager:
         """Load a Jinja template file."""
         with open(template_path, "r") as f:
             chat_template = "".join(f.readlines()).strip("\n")
-        if tokenizer_manager.tokenizer is not None:
-            tokenizer_manager.tokenizer.chat_template = chat_template.replace(
-                "\\n", "\n"
-            )
+        tokenizer_manager.tokenizer.chat_template = chat_template.replace("\\n", "\n")
         self._chat_template_name = None
         # Detect content format from the loaded template
         self._jinja_template_content_format = detect_jinja_template_content_format(
@@ -429,7 +426,7 @@ class TemplateManager:
 
             # Handle dict templates (multiple named templates)
             if isinstance(template, dict):
-                return self._select_named_template(template)
+                return self._select_named_template(template, tokenizer_manager)
 
             # Single string template
             return template
@@ -438,7 +435,9 @@ class TemplateManager:
             logger.warning(f"Error getting chat template: {e}")
             return None
 
-    def _select_named_template(self, templates: Dict[str, str]) -> str:
+    def _select_named_template(
+        self, templates: Dict[str, str], tokenizer_manager: TokenizerManager
+    ) -> str:
         if not templates:
             raise ValueError("Empty templates dict provided")
 

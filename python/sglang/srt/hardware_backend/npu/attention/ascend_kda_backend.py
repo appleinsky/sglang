@@ -1,3 +1,4 @@
+import math
 from typing import Optional
 
 import torch
@@ -15,6 +16,8 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+_LOG2_E = math.log2(math.e)
 
 
 class _AscendKDAExtendKernel:
@@ -220,7 +223,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 lower_bound=layer.lower_bound,
             )
 
-        self.track_mamba_state_decode(
+        self._track_mamba_state_decode(
             forward_batch,
             conv_states,
             ssm_states,
@@ -327,7 +330,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_g = fused_kda_gate(
-            g.flatten(-2).contiguous(),
+            g.flatten(-2),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,
@@ -419,7 +422,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if dense_a.ndim == 3:
             dense_a = dense_a.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_a = fused_kda_gate(
-            dense_a.flatten(-2).contiguous(),
+            dense_a.flatten(-2),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,

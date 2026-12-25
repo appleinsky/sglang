@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
-import sys
-from collections.abc import Sequence
 
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -17,22 +15,7 @@ class RaiseNotImplementedAction(argparse.Action):
         raise NotImplementedError(f"The {option_string} option is not yet implemented")
 
 
-def refresh_cli_destinations(parser: argparse.ArgumentParser) -> None:
-    """Keep ServerArgs explicit-argument resolution aligned with added CLI flags."""
-    parser.set_defaults(
-        _sglang_cli_destinations={
-            option[2:].replace("-", "_"): action.dest
-            for action in parser._actions
-            for option in action.option_strings
-            if option.startswith("--")
-        }
-    )
-
-
-def add_resolved_pipeline_config_cli_args(
-    parser: argparse.ArgumentParser,
-    argv: Sequence[str] | None = None,
-) -> None:
+def add_resolved_pipeline_config_cli_args(parser: argparse.ArgumentParser) -> None:
     """Let the selected or detected pipeline's config contribute extra CLI args.
 
     The base ``PipelineConfig`` CLI args are registered before the model is known,
@@ -52,19 +35,12 @@ def add_resolved_pipeline_config_cli_args(
     )
     pre.add_argument("--config", default=None)
     pre.add_argument("--model-path", dest="model_path", default=None)
-    pre.add_argument("--model-type", dest="model_type", default=None)
-    pre.add_argument("--dry-run", action="store_true", default=False)
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        known, remaining = pre.parse_known_args(raw_argv)
+        known, _ = pre.parse_known_args()
     except SystemExit:
         return
     pipeline_class_name = known.pipeline_class_name
     model_path = known.model_path
-    if not model_path and remaining:
-        idx = 1 if remaining[0] in ("serve", "generate") else 0
-        if idx < len(remaining) and not remaining[idx].startswith("-"):
-            model_path = remaining[idx]
     if not pipeline_class_name and known.config:
         try:
             config_args = ServerArgs.load_config_file(known.config) or {}
@@ -91,4 +67,3 @@ def add_resolved_pipeline_config_cli_args(
         return
     if classes and hasattr(classes[0], "add_pipeline_cli_args"):
         classes[0].add_pipeline_cli_args(parser)
-        refresh_cli_destinations(parser)

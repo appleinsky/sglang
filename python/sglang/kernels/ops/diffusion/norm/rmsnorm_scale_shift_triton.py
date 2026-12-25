@@ -6,11 +6,10 @@ Computes, for each token row,
     y = rmsnorm(x) * (1 + scale) + shift
 
 where ``x`` is ``[B, S, D]`` (bf16/fp16/fp32), the RMSNorm weight is ``[D]``, and
-the ``scale``/``shift`` views are either per-sample ``[B, 1, D]`` (broadcast across
-``S``) or per-token ``[B, S, D]`` (cast to fp32 in kernel). ``scale``/``shift`` are
-typically non-contiguous ``chunk`` views of the ``[B, 1, 6D]`` or ``[B, S, 6D]``
-modulation tensor, so the kernel takes their batch/seq strides and reads them
-strided instead of materializing contiguous copies. The whole chain runs in
+the per-token ``scale``/``shift`` are ``[B, S, D]`` views (cast to fp32 in
+kernel). ``scale``/``shift`` are typically non-contiguous ``chunk`` views of the
+``[B, S, 6D]`` modulation tensor, so the kernel takes their row stride and reads
+them strided instead of materializing contiguous copies. The whole chain runs in
 one kernel in fp32 with a single rounding to the output dtype, replacing the
 eager LingBot chain ``(norm(x) * (1 + scale) + shift).to(dtype)``.
 
@@ -31,12 +30,6 @@ import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
 from sglang.kernels.numerics import round_bf16_to_fp32
-from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
-from sglang.kernels.ops.diffusion.common.partial_sum import (
-    PartialSum,
-    load_partial_sum,
-    split_partials,
-)
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -47,34 +40,37 @@ def _rmsnorm_scale_shift_kernel(
     w_ptr,
     scale_ptr,
     shift_ptr,
-    mod_batch_stride,
-    mod_seq_stride,
-    SEQ_PER_BATCH,
+    mod_row_stride,
+    SEQ,
     DIM: tl.constexpr,
     EPS: tl.constexpr,
+    BLOCK_SIZE_SEQ: tl.constexpr,
     BLOCK_SIZE_DIM: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    batch_idx = row // SEQ_PER_BATCH
-    seq_idx = row % SEQ_PER_BATCH
-    cols = tl.arange(0, BLOCK_SIZE_DIM)
-    mask = cols < DIM
+    seq_blk_id = tl.program_id(0)
+    seq_id = seq_blk_id * BLOCK_SIZE_SEQ
 
-    xy_offset = row * DIM + cols
-    mod_offset = batch_idx * mod_batch_stride + seq_idx * mod_seq_stride + cols
+    seq_offset = seq_id + tl.arange(0, BLOCK_SIZE_SEQ)[:, None]
+    s_mask = seq_offset < SEQ
+    d_offset = tl.arange(0, BLOCK_SIZE_DIM)[None, :]
+    d_mask = d_offset < DIM
+    mask = s_mask & d_mask
 
-    x = tl.load(x_ptr + xy_offset, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(scale_ptr + mod_offset, mask=mask, other=0.0).to(tl.float32)
-    shift = tl.load(shift_ptr + mod_offset, mask=mask, other=0.0).to(tl.float32)
+    xy_ptr = seq_offset * DIM + d_offset
+    mod_ptr = seq_offset * mod_row_stride + d_offset
+
+    x = tl.load(x_ptr + xy_ptr, mask=mask, other=0.0).to(tl.float32)
+    mean_square = tl.sum(x * x, axis=1, keep_dims=True) / DIM
+    rstd = tl.math.rsqrt(mean_square + EPS)
+    w = tl.load(w_ptr + d_offset, mask=d_mask).to(tl.float32)
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
 
     y = (x * rstd * w) * (1.0 + scale) + shift
-    tl.store(y_ptr + xy_offset, y, mask=mask)
+    tl.store(y_ptr + xy_ptr, y, mask=mask)
 
 
 @register_custom_op(op_name="rmsnorm_scale_shift_per_token_cuda", out_shape="x")
-@replay_launches
 def _rmsnorm_scale_shift_per_token_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -82,36 +78,34 @@ def _rmsnorm_scale_shift_per_token_cuda(
     shift: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    B, S, D = x.shape
+    shape = x.shape
     out = torch.empty_like(x)
-    total_rows = B * S
+    x2 = x.reshape(-1, shape[-1])
+    out2 = out.reshape(-1, shape[-1])
+    scale2 = scale.reshape(-1, shape[-1])
+    shift2 = shift.reshape(-1, shape[-1])
+    S, D = x2.shape
 
-    # scale/shift share strides of their parent modulation tensor (either
-    # per-sample [B, 1, D] broadcast or per-token [B, S, D] strided views).
-    assert scale.stride(0) == shift.stride(0)
-    mod_batch_stride = scale.stride(0)
-    if scale.shape[1] == 1:
-        mod_seq_stride = 0
-    else:
-        assert scale.stride(1) == shift.stride(1)
-        mod_seq_stride = scale.stride(1)
+    # scale/shift share the row stride of their parent modulation tensor
+    # (contiguous rows, possibly strided across the 6*D row).
+    assert scale2.stride(0) == shift2.stride(0)
+    mod_row_stride = scale2.stride(0)
 
-    # One row per program: packing multiple wide fp32 row tiles per CTA spills
-    # registers to local memory.
+    block_size_seq = min(16, triton.next_power_of_2(max(1, S // 512)))
+    grid = (triton.cdiv(S, block_size_seq),)
     with torch.get_device_module().device(x.device):
-        _rmsnorm_scale_shift_kernel[(total_rows,)](
-            out,
-            x,
+        _rmsnorm_scale_shift_kernel[grid](
+            out2,
+            x2,
             weight,
-            scale,
-            shift,
-            mod_batch_stride,
-            mod_seq_stride,
+            scale2,
+            shift2,
+            mod_row_stride,
             S,
             DIM=D,
             EPS=eps,
             BLOCK_SIZE_DIM=triton.next_power_of_2(D),
-            num_warps=8,
+            BLOCK_SIZE_SEQ=block_size_seq,
         )
     return out
 
@@ -122,38 +116,25 @@ def can_use_rmsnorm_scale_shift_per_token(
     scale: torch.Tensor,
     shift: torch.Tensor,
 ) -> bool:
-    if not (
+    return (
         x.is_cuda
         and x.dim() == 3
         and x.is_contiguous()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and weight.is_cuda
         and weight.dim() == 1
-        and weight.is_contiguous()
         and weight.numel() == x.shape[-1]
-        and scale.is_cuda
-        and shift.is_cuda
-        and weight.device == x.device
-        and scale.device == x.device
-        and shift.device == x.device
-        and scale.dim() == 3
-        and scale.shape == shift.shape
-        and scale.shape[0] == x.shape[0]
-        and scale.shape[1] in (1, x.shape[1])
-        and scale.shape[2] == x.shape[2]
+        and scale.shape == x.shape
+        and shift.shape == x.shape
         and scale.dtype == shift.dtype
         and scale.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        # rows must be contiguous (stride(2) == 1); batch/seq strides may be
-        # non-contiguous chunk views of [B, 1, 6D] or [B, S, 6D] modulation.
+        # rows must be contiguous (stride(1) == 1); row stride may differ
+        # (non-contiguous chunk views of the [B, S, 6D] modulation tensor).
         and scale.stride(0) == shift.stride(0)
         and scale.stride(2) == 1
         and shift.stride(2) == 1
         and x.numel() > 0
-    ):
-        return False
-    if scale.shape[1] > 1 and scale.stride(1) != shift.stride(1):
-        return False
-    return True
+    )
 
 
 def rmsnorm_scale_shift_per_token(
@@ -163,7 +144,7 @@ def rmsnorm_scale_shift_per_token(
     shift: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """Fused ``rmsnorm(x) * (1 + scale) + shift`` for per-token or per-sample scale/shift."""
+    """Fused ``rmsnorm(x) * (1 + scale) + shift`` with per-token scale/shift."""
     return _rmsnorm_scale_shift_per_token_cuda(x, weight, scale, shift, eps)
 
 
@@ -196,7 +177,6 @@ def _rmsnorm_indexed_scale_shift_kernel(
 
 
 @register_custom_op(op_name="rmsnorm_indexed_scale_shift_cuda", out_shape="x")
-@replay_launches
 def _rmsnorm_indexed_scale_shift_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -232,7 +212,6 @@ def _indexed_gate_rmsnorm_scale_shift_kernel(
     y_ptr,
     x_ptr,
     other_ptr,
-    peer_ptr,
     gate_ptr,
     w_ptr,
     scale_ptr,
@@ -244,23 +223,18 @@ def _indexed_gate_rmsnorm_scale_shift_kernel(
     DIM: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_SIZE_DIM: tl.constexpr,
-    HAS_PEER: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE_DIM)
     mask = cols < DIM
     index = tl.load(idx_ptr + row * idx_stride)
 
-    # _indexed_gate_bf16_kernel's residual, stored in place at its rounding;
-    # with HAS_PEER, other is the sum of two TP ranks' partials, rounded as
-    # their all-reduce leaves it
+    # _indexed_gate_bf16_kernel's residual, stored in place at its rounding
     x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + index * gate_row_stride + cols, mask=mask, other=0.0).to(
         tl.float32
     )
-    other = load_partial_sum(
-        other_ptr + row * DIM + cols, peer_ptr + row * DIM + cols, mask, HAS_PEER
-    ).to(tl.float32)
+    other = tl.load(other_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
     x = (x + round_bf16_to_fp32(gate * other)).to(x_ptr.dtype.element_ty)
     tl.store(x_ptr + row * DIM + cols, x, mask=mask)
 
@@ -284,7 +258,6 @@ def _indexed_gate_rmsnorm_scale_shift_cuda(
     x: torch.Tensor,
     gate: torch.Tensor,
     other: torch.Tensor,
-    peer: torch.Tensor | None,
     weight: torch.Tensor,
     shift: torch.Tensor,
     scale: torch.Tensor,
@@ -298,7 +271,6 @@ def _indexed_gate_rmsnorm_scale_shift_cuda(
             out,
             x,
             other,
-            other if peer is None else peer,
             gate,
             weight,
             scale,
@@ -310,7 +282,6 @@ def _indexed_gate_rmsnorm_scale_shift_cuda(
             DIM=D,
             EPS=eps,
             BLOCK_SIZE_DIM=triton.next_power_of_2(D),
-            HAS_PEER=peer is not None,
             num_warps=8,
         )
     return out
@@ -319,25 +290,16 @@ def _indexed_gate_rmsnorm_scale_shift_cuda(
 def can_use_indexed_gate_rmsnorm_scale_shift(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor | PartialSum,
+    other: torch.Tensor,
     weight: torch.Tensor,
     shift: torch.Tensor,
     scale: torch.Tensor,
     indices: torch.Tensor,
 ) -> bool:
-    other, peer = split_partials(other)
     return (
         x.dtype == other.dtype == gate.dtype == torch.bfloat16
         and other.shape == x.shape
         and other.is_contiguous()
-        and (
-            peer is None
-            or (
-                peer.shape == x.shape
-                and peer.dtype == other.dtype
-                and peer.is_contiguous()
-            )
-        )
         and gate.dim() == 2
         and gate.shape[1] == x.shape[1]
         and gate.stride(1) == 1
@@ -348,7 +310,7 @@ def can_use_indexed_gate_rmsnorm_scale_shift(
 def indexed_gate_rmsnorm_scale_shift_(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor | PartialSum,
+    other: torch.Tensor,
     weight: torch.Tensor,
     shift: torch.Tensor,
     scale: torch.Tensor,
@@ -357,12 +319,9 @@ def indexed_gate_rmsnorm_scale_shift_(
 ) -> torch.Tensor:
     """``indexed_gate_bf16_(x, gate, other, indices)`` then
     ``rmsnorm_indexed_scale_shift`` of the updated ``x``, in one pass with the
-    same roundings; ``x`` is updated in place and the normed rows returned.
-    ``other`` may be a two-rank row-parallel layer's ``PartialSum``, which the
-    kernel adds as it reads."""
-    other, peer = split_partials(other)
+    same roundings; ``x`` is updated in place and the normed rows returned."""
     return _indexed_gate_rmsnorm_scale_shift_cuda(
-        x, gate, other, peer, weight, shift, scale, indices, eps
+        x, gate, other, weight, shift, scale, indices, eps
     )
 
 

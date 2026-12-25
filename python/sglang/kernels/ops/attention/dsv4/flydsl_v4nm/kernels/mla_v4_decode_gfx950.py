@@ -4,9 +4,8 @@
 # Vendored from ROCm/aiter#5882 (https://github.com/ROCm/aiter/pull/5882),
 # commit 03359c43df (03359c43df40abf91ac38a2040c9b8e284d92297),
 # file aiter/ops/flydsl/kernels/mla_v4_decode_gfx950.py.
-# Unchanged except for import paths, sglang formatting (isort, ruff format),
-# and the AGPR budget attribute in _kattrs (flydsl >= 0.5.5).
-# TODO(aiter#5882): remove once the aiter pin has ROCm/aiter#5882 and this _kattrs fix
+# Unchanged except for import paths and sglang formatting (isort, ruff format).
+# TODO(aiter#5882): remove once ROCm/aiter#5882 is in the aiter pin
 
 """DeepSeek-V4 fp8 MLA decode (v4 nm contract) in one FlyDSL launch on gfx950.
 
@@ -5186,22 +5185,15 @@ def build_mla_v4_decode(cfg: V4Cfg):
             body(0)
 
     def _kattrs():
-        if main.agpr:
-            agprs = "256"
-        elif cfg.Q16:
-            # Above 256 threads flydsl >= 0.5.5 defaults amdgpu-agpr-alloc to 0;
-            # Q16's AGPR asm needs LLVM's usual half split, the q16 agpr budget.
-            agprs = "128"
-        else:
+        if not main.agpr:
             return {}
         va = {}
-        # Only the llvm.-prefixed key survives convert-gpu-to-rocdl.
-        va["llvm.passthrough"] = _ir.ArrayAttr.get(
+        va["passthrough"] = _ir.ArrayAttr.get(
             [
                 _ir.ArrayAttr.get(
                     [
                         _ir.StringAttr.get("amdgpu-agpr-alloc"),
-                        _ir.StringAttr.get(agprs),
+                        _ir.StringAttr.get("256"),
                     ]
                 )
             ]

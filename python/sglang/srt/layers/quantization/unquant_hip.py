@@ -7,22 +7,18 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_hip
-from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
-_use_aiter = use_aiter()
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_gfx95 = _is_hip and is_gfx95_supported()
-# (N, K) -> rows of the dense GEMMs hipBLASLt runs faster than AITER's tuned table; keyed by shape only,
-# so every gfx950 BF16 linear of that shape takes the range. Past it (prefill batches) they keep the table.
-_HIPBLASLT_ROWS = {
-    # Kimi-K3.1 TP8 MoE front, KDA in_proj, latent up_proj, o_proj: 256-512 rows on MI350X, level at 128.
-    **dict.fromkeys(
-        ((6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)), (129, 512)
-    ),
-    # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
-    (4608, 8192): (129, 256),
-}
+# (N, K) of the Kimi-K3.1 TP8 dense GEMMs hipBLASLt runs faster than AITER's tuned table at
+# 256-512 rows on MI350X (MoE front, KDA in_proj, latent up_proj, o_proj); level at 128.
+# Past the measured range (prefill batches) they keep the table.
+_HIPBLASLT_MIN_M = 129
+_HIPBLASLT_MAX_M = 512
+_HIPBLASLT_SHAPES = frozenset({(6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)})
 
 
 @functools.lru_cache(maxsize=4096)
@@ -75,8 +71,11 @@ def _dma_aligned(t: torch.Tensor) -> bool:
 
 def prefer_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether this bf16 GEMM goes to hipBLASLt (torch.mm) rather than AITER's tuned table."""
-    rows = _HIPBLASLT_ROWS.get((n, k))
-    return _is_gfx95 and rows is not None and rows[0] <= m <= rows[1]
+    return (
+        _is_gfx95
+        and _HIPBLASLT_MIN_M <= m <= _HIPBLASLT_MAX_M
+        and (n, k) in _HIPBLASLT_SHAPES
+    )
 
 
 def a16w16_into(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> bool:

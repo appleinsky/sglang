@@ -1,28 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 """HIP Kimi-K3 fused Kimi Delta Attention decode for gfx950 (MI350X / MI355X).
 
-The extension uses the SGLang JIT cache.
+The extension is JIT-compiled with ``torch.utils.cpp_extension`` on first use
+and cached under ``TORCH_EXTENSIONS_DIR``.
 """
 
 from __future__ import annotations
 
+import os
+
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.kda_kernels import _cuda_source
 
-_decode_kernel = None
+_ext = None
 
 
-@cache_once
 def load_ext():
-    global _decode_kernel
-    module = load_jit(
-        "kda_decode_gfx950",
-        cuda_files=["attention/kda_decode_gfx950.cu"],
-        cuda_wrappers=[("kda_decode_gfx950", "kda_decode_gfx950")],
-    )
-    _decode_kernel = module.kda_decode_gfx950
-    return module
+    """Build and cache the gfx950 HIP extension."""
+    global _ext
+    if _ext is None:
+        from sglang.srt.utils.cpp_extension_loader import (
+            load_extension_with_recovery,
+        )
+
+        # torch's JIT builds for every arch in PYTORCH_ROCM_ARCH
+        previous_arch = os.environ.get("PYTORCH_ROCM_ARCH")
+        os.environ["PYTORCH_ROCM_ARCH"] = "gfx950"
+        try:
+            _ext = load_extension_with_recovery(
+                name="kda_decode_gfx950",
+                sources=[_cuda_source("attention/kda_decode_gfx950.cu")],
+                extra_cuda_cflags=["-O3"],
+                extra_cflags=["-O3"],
+            )
+        finally:
+            if previous_arch is None:
+                os.environ.pop("PYTORCH_ROCM_ARCH", None)
+            else:
+                os.environ["PYTORCH_ROCM_ARCH"] = previous_arch
+    return _ext
 
 
 def kda_decode_gfx950(
@@ -43,11 +60,7 @@ def kda_decode_gfx950(
     norm_eps: float,
 ) -> None:
     """Writes ``out``; conv_state and state at state_indices are updated in place."""
-    kernel = _decode_kernel
-    if kernel is None:
-        load_ext()
-        kernel = _decode_kernel
-    kernel(
+    load_ext().kda_decode_gfx950(
         f_a,
         f_b_weight,
         mixed_qkv,

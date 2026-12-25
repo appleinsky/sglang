@@ -3,9 +3,6 @@ import os
 from contextlib import suppress
 from typing import Optional
 
-from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
-    PRIVATE_CACHE_CONTROL,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -69,10 +66,7 @@ class CloudStorage:
                 local_path,
                 self.bucket_name,
                 destination_key,
-                ExtraArgs={
-                    "ContentType": content_type,
-                    "CacheControl": PRIVATE_CACHE_CONTROL,
-                },
+                ExtraArgs={"ContentType": content_type},
             )
 
         try:
@@ -88,7 +82,7 @@ class CloudStorage:
             raise
         except Exception as e:
             # If upload fails, log the error and return None for fallback
-            logger.error("Media upload failed (%s)", type(e).__name__)
+            logger.error(f"Upload failed for {destination_key}: {e}")
             return None
 
         # Simplified URL generation with a default region
@@ -100,7 +94,7 @@ class CloudStorage:
             region = self.region_name or "us-east-1"
             url = f"https://{self.bucket_name}.s3.{region}.amazonaws.com/{destination_key}"
 
-        logger.info("Media uploaded to cloud storage")
+        logger.info(f"Uploaded {local_path} to {url}")
         return url
 
     async def upload_and_cleanup(self, file_path: str) -> Optional[str]:
@@ -116,9 +110,7 @@ class CloudStorage:
                 # pass if removal fails
                 os.remove(file_path)
             except OSError as e:
-                logger.warning(
-                    "Failed to remove uploaded temporary media (errno=%s)", e.errno
-                )
+                logger.warning(f"Failed to remove temporary file {file_path}: {e}")
         return url
 
     async def upload_all_and_cleanup(self, paths: list[str]) -> list[Optional[str]]:

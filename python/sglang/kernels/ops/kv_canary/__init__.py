@@ -1,8 +1,8 @@
 """KV-cache canary kernels: plan, write and verify canary slots, and scatter
 each request's expected token ids into its pool row."""
 
-from sglang.kernels.registry import register_op
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.registry import register_kernel
+from sglang.kernels.spec import KernelBackend, KernelSpec
 
 # The launchers fall back to their torch references off CUDA, so no device pin.
 for _mod, _fn, _backend in (
@@ -16,5 +16,11 @@ for _mod, _fn, _backend in (
         KernelBackend.TRITON,
     ),
 ):
-    register_op(f"kv_canary.{_fn}", _backend, module=_mod)
+    register_kernel(
+        KernelSpec(
+            op=f"kv_canary.{_fn}",
+            backend=_backend,
+            target=f"sglang.kernels.ops.kv_canary.{_mod}:{_fn}",
+        )
+    )
 del _mod, _fn, _backend

@@ -212,32 +212,27 @@ _VERSIONED_PACKAGES = (
 
 
 @cache_once
-def _target_tag(arch: Optional[CompileArch] = None, with_device: bool = True) -> str:
+def _target_tag(arch: Optional[CompileArch] = None) -> str:
     """Short, human-readable target name used as a cache path segment: the
     CUDA target ``arch``, by default the local GPU's.
 
     HIP deliberately uses ``gcnArchName`` rather than the CUDA-shaped
     ``(major, minor)`` capability: the latter maps gfx940/gfx941/gfx942 onto a
-    single ``9.4``, which are three different compile targets. A HIP module
-    without device code has no GPU target, so it never probes for one.
+    single ``9.4``, which are three different compile targets.
     """
     if is_sail_runtime():
         sail_arch = envs.SGLANG_SAIL_GPU_ARCH.get()
         safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in sail_arch)
         return f"sail_{safe}"
     if is_hip_runtime():
-        if not with_device:
-            return "hip_host"
-        return toolchain.gpu_arch_name().split(":")[0]
+        return toolchain.gpu_arch_name().split(":")[0] or "unknown"
     arch = arch or get_compile_arch()
     prefix = "mp" if is_musa_runtime() else "sm"
     return f"{prefix}{arch.major}{arch.minor}{arch.suffix}"
 
 
 @cache_once
-def _environment_fingerprint(
-    arch: Optional[CompileArch] = None, with_device: bool = True
-) -> str:
+def _environment_fingerprint(arch: Optional[CompileArch] = None) -> str:
     """Environment part of ``build_key``: target (the CUDA target ``arch``, by
     default the local GPU's), compilers, package versions.
 
@@ -256,7 +251,7 @@ def _environment_fingerprint(
         sail_arch = envs.SGLANG_SAIL_GPU_ARCH.get()
         target = f"hgcc:{sail_arch}:sailify-{sailify_version()}"
     elif is_hip_runtime():
-        target = f"hip:{toolchain.gpu_arch_name()}" if with_device else "hip:host"
+        target = f"hip:{toolchain.gpu_arch_name()}"
     else:
         arch = arch or get_compile_arch()
         target = f"{'musa' if is_musa_runtime() else 'cuda'}:{arch.target_name}"
@@ -306,7 +301,7 @@ def compute_build_key(spec: BuildSpec, *, build_file: str) -> str:
             tuple(source_digests),
             _normalize_text(build_file),
             _normalize_text(repr(units)),
-            _environment_fingerprint(spec.compile_arch, spec.has_device_code),
+            _environment_fingerprint(spec.compile_arch),
         ]
     )
 
@@ -327,15 +322,11 @@ def cache_root() -> pathlib.Path:
 
 
 def build_key_dir(
-    *,
-    module_name: str,
-    build_key: str,
-    arch: Optional[CompileArch] = None,
-    with_device: bool = True,
+    *, module_name: str, build_key: str, arch: Optional[CompileArch] = None
 ) -> pathlib.Path:
     return (
         cache_root()
-        / _target_tag(arch, with_device)
+        / _target_tag(arch)
         / module_name
         / f"{_BUILD_KEY_PREFIX}{build_key}"
     )

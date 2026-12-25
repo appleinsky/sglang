@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
 
 from .scoring import (
     decode_scores,
@@ -35,7 +36,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     from .scoring import DeepGEMMPrefillData
-    from .selector import TopKSelector
 
 
 def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
@@ -53,7 +53,6 @@ class FullTopKIndexer:
         req_to_token: torch.Tensor,
         use_deep_gemm_prefill: bool,
         use_deep_gemm_decode: bool,
-        selector: TopKSelector,
         use_prefill_lite_topk: bool = False,
     ):
         self.token_to_kv_pool = token_to_kv_pool
@@ -61,12 +60,8 @@ class FullTopKIndexer:
         self.use_deep_gemm_prefill = use_deep_gemm_prefill
         self.use_prefill_lite_topk = use_prefill_lite_topk
         self.use_deep_gemm_decode = use_deep_gemm_decode
-        self.selector = selector
-        # DeepSelect's paged decode fuses its own selection, so FlashInfer skips it.
         self.use_deep_select_decode = (
-            selector.backend.is_sgl_kernel()
-            and not use_deep_gemm_decode
-            and is_deep_select_supported()
+            not use_deep_gemm_decode and is_deep_select_supported()
         )
 
     def topk_prefill(self, inputs: PrefillInputs) -> None:
@@ -109,11 +104,9 @@ class FullTopKIndexer:
             inputs.layer_id, data.k_slots
         )
         if shard is None:
-            dense_prefill_topk(data, kv, out=out, selector=self.selector)
+            dense_prefill_topk(data, kv, out=out)
         else:
-            sharded_dense_prefill_topk(
-                data, kv, out=out, shard=shard, selector=self.selector
-            )
+            sharded_dense_prefill_topk(data, kv, out=out, shard=shard)
         data.write_page_indices(inputs)
 
     def _prefill_lite_topk(
@@ -150,7 +143,7 @@ class FullTopKIndexer:
         )
         for request, chunks in requests:
             for chunk in chunks:
-                _, idx = self.selector.dense(chunk.scores, request.k)
+                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
                 write_prefill(inputs, request, chunk, idx)
 
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
@@ -172,12 +165,14 @@ class FullTopKIndexer:
                     indices=indices,
                 )
                 # TODO(dark): add bf16 topk
-                self.selector.paged_from_metadata(
+                topk_transform_paged_from_metadata(
                     logits,
                     metadata,
                     inputs.out_page_indices,
                     rows=rows,
-                    plan=topk_plans[chunk_idx] if topk_plans is not None else None,
+                    topk_metadata=(
+                        topk_plans[chunk_idx] if topk_plans is not None else None
+                    ),
                 )
             return
         q, lens, table, indices = data.paged_logits_args(metadata)
@@ -192,16 +187,16 @@ class FullTopKIndexer:
             indices=indices,
         )
         # TODO(dark): add bf16 topk
-        self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
+        topk_transform_paged_from_metadata(
+            logits, metadata, inputs.out_page_indices, None
+        )
 
     def _torch_decode(self, inputs: DecodeInputs) -> None:
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            compute_topk_plan=(
-                self.selector.needs_topk_plan and not self.use_deep_select_decode
-            ),
+            compute_topk_plan=not self.use_deep_select_decode,
         )
         if d is None:
             return
@@ -217,4 +212,4 @@ class FullTopKIndexer:
                 output_idx=inputs.out_page_indices[: d.bs],
             )
             return
-        select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
+        select_decode(inputs, d, inputs.indexer.index_topk)

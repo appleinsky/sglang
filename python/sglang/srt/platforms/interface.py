@@ -69,14 +69,6 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
-    ``supports_megakernel``: allow ``--enable-megakernel`` to select a
-    target-specific provider on this out-of-tree platform.
-    ``supports_flashinfer``: FlashInfer can run on this platform when the
-    package is installed and enabled.
-    ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
-    through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
-    can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
-    in-tree devices qualify by construction.
     """
 
     supports_triton: bool = False
@@ -84,9 +76,6 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
-    supports_megakernel: bool = False
-    supports_flashinfer: bool = False
-    prefill_only_noop_kv_pool: bool = False
 
 
 class SRTPlatform(DeviceMixin):
@@ -116,14 +105,6 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
-    def get_megakernel_target(self) -> str | None:
-        """Return the registration target, identically in launcher and workers.
-
-        An opted-in platform must provide a target without initializing its
-        device runtime. This is also called from the tokenizer process.
-        """
-        return None
-
     def apply_profile_request_defaults(self, req: ProfileReq) -> None:
         """Fill platform defaults for fields a profile request leaves unset.
 
@@ -145,10 +126,6 @@ class SRTPlatform(DeviceMixin):
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
-
-    def get_dsv4_model_ops(self):
-        """Optional DeepSeek V4 model operations; None keeps the native model path."""
-        return None
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
@@ -196,14 +173,6 @@ class SRTPlatform(DeviceMixin):
         caller that supplies ``MoeExpertExecutorContext``.
         """
         return None
-
-    def get_default_kda_prefill_backend(self) -> Optional[str]:
-        """A supported platform KDA prefill default, or None for shared policy."""
-        return None
-
-    def supports_linear_attn_extra_buffer(self, backend: str, hf_config: Any) -> bool:
-        """Whether this backend writes the model's tracked recurrent states."""
-        return backend == "triton"
 
     def get_weight_update_handlers(self) -> dict[str, Callable[..., Any]]:
         """Weight transports this platform serves through /plugin_weight_update, by name.
@@ -381,6 +350,39 @@ class SRTPlatform(DeviceMixin):
         forward hooks on an in-tree model class; mutate ``model`` in place.
         """
         pass
+
+    def post_load_draft_model(self, model: torch.nn.Module) -> None:
+        """Called once after a speculative draft model's weights are loaded."""
+        pass
+
+    def maybe_project_mxfp8_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: torch.nn.Module,
+        *,
+        is_draft: bool = True,
+        force: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """Optional platform-accelerated online MXFP8 LM-head projection; None falls back."""
+        return None
+
+    def maybe_project_mxfp8_draft_linear(
+        self,
+        x: torch.Tensor,
+        weight_holder: Optional[torch.nn.Module] = None,
+        *,
+        weight: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Optional platform-accelerated online MXFP8 projection for draft auxiliary heads."""
+        return None
+
+    def prefer_native_dtype_verify_logits(self) -> bool:
+        """Whether speculative verify/draft logits can stay in native BF16/FP16."""
+        return False
+
+    def skip_untracked_mamba_commit_on_cpu(self) -> bool:
+        """Whether post-verify Mamba commit should skip tracking on CPU when no page boundary can cross."""
+        return False
 
     # ------------------------------------------------------------------
     # Teardown

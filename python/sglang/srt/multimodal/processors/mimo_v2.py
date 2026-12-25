@@ -24,12 +24,11 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.mimo_v2 import MiMoV2ForCausalLM
-from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.media_io import (
     ImageData,
     VideoData,
+    check_local_media_file,
     download_remote_media,
-    local_media_decoder_source,
     media_url_timeout,
     read_local_media_file,
 )
@@ -62,36 +61,6 @@ class ImageInput:
             )
 
 
-def _validate_video_input(item: "VideoInput | VideoAudioInput") -> None:
-    if not isinstance(item.video, (str, bytes, tuple)):
-        raise ValueError(
-            f"video must be a str, bytes, or tuple, but got {type(item.video)}"
-        )
-    if isinstance(item.video, tuple):
-        if len(item.video) != 2:
-            raise ValueError(
-                f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(item.video)} elements"
-            )
-        if not isinstance(item.video[0], torch.Tensor) or not isinstance(
-            item.video[1], torch.Tensor
-        ):
-            raise ValueError(
-                f"video must be a tuple of Tensors (pixels, timestamps), but got {type(item.video[0])} and {type(item.video[1])}"
-            )
-        if (
-            item.video[0].ndim != 4
-            or item.video[1].ndim != 1
-            or item.video[0].shape[0] != item.video[1].shape[0]
-        ):
-            raise ValueError(
-                f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {item.video[0].shape} and {item.video[1].shape}"
-            )
-    assert item.segment_type in ["individual", "partial"]
-    assert item.segment_type == "partial" or (
-        item.start_time is None and item.end_time is None
-    )
-
-
 @dataclass
 class VideoInput:
     video: str | bytes | tuple[torch.Tensor, torch.Tensor]
@@ -108,7 +77,33 @@ class VideoInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
     def __post_init__(self):
-        _validate_video_input(self)
+        if not isinstance(self.video, (str, bytes, tuple)):
+            raise ValueError(
+                f"video must be a str, bytes, or tuple, but got {type(self.video)}"
+            )
+        if isinstance(self.video, tuple):
+            if len(self.video) != 2:
+                raise ValueError(
+                    f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(self.video)} elements"
+                )
+            if not isinstance(self.video[0], torch.Tensor) or not isinstance(
+                self.video[1], torch.Tensor
+            ):
+                raise ValueError(
+                    f"video must be a tuple of Tensors (pixels, timestamps), but got {type(self.video[0])} and {type(self.video[1])}"
+                )
+            if (
+                self.video[0].ndim != 4
+                or self.video[1].ndim != 1
+                or self.video[0].shape[0] != self.video[1].shape[0]
+            ):
+                raise ValueError(
+                    f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {self.video[0].shape} and {self.video[1].shape}"
+                )
+        assert self.segment_type in ["individual", "partial"]
+        assert self.segment_type == "partial" or (
+            self.start_time is None and self.end_time is None
+        )
 
 
 @dataclass
@@ -128,7 +123,33 @@ class VideoAudioInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
     def __post_init__(self):
-        _validate_video_input(self)
+        if not isinstance(self.video, (str, bytes, tuple)):
+            raise ValueError(
+                f"video must be a str, bytes, or tuple, but got {type(self.video)}"
+            )
+        if isinstance(self.video, tuple):
+            if len(self.video) != 2:
+                raise ValueError(
+                    f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(self.video)} elements"
+                )
+            if not isinstance(self.video[0], torch.Tensor) or not isinstance(
+                self.video[1], torch.Tensor
+            ):
+                raise ValueError(
+                    f"video must be a tuple of Tensors (pixels, timestamps), but got {type(self.video[0])} and {type(self.video[1])}"
+                )
+            if (
+                self.video[0].ndim != 4
+                or self.video[1].ndim != 1
+                or self.video[0].shape[0] != self.video[1].shape[0]
+            ):
+                raise ValueError(
+                    f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {self.video[0].shape} and {self.video[1].shape}"
+                )
+        assert self.segment_type in ["individual", "partial"]
+        assert self.segment_type == "partial" or (
+            self.start_time is None and self.end_time is None
+        )
 
         if not isinstance(self.audio, (str, bytes, torch.Tensor)):
             raise ValueError(
@@ -472,7 +493,7 @@ class MiMoProcessor:
             if isinstance(source, str):
                 if source.startswith("file://"):
                     source = unquote(urlparse(source).path)
-                source = local_media_decoder_source(source)
+                source = check_local_media_file(source)
             AudioDecoder(source)
             return True
         except Exception:
@@ -1770,14 +1791,11 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                     contents.append(Content(type="text", content=text_part))
 
         loop = asyncio.get_running_loop()
-        # The audio pipeline runs on the CPU, so audio and text alone select no GPU.
-        visual = any(c.type in ("image", "video", "video_audio") for c in contents)
         try:
-            with cpu_only_media_tasks(not visual):
-                input_sample = await loop.run_in_executor(
-                    self.io_executor,
-                    lambda: self.mimo_processor.process(contents, verbose=False),
-                )
+            input_sample = await loop.run_in_executor(
+                self.io_executor,
+                lambda: self.mimo_processor.process(contents, verbose=False),
+            )
         except RuntimeError as e:
             logger.error(f"MiMo processor failed in process_mm_data_async: {e}")
             raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")

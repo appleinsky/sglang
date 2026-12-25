@@ -12,9 +12,6 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBack
 from sglang.srt.layers.attention.linear.linear_metadata import (
     BailingLinearMetadata,
 )
-from sglang.srt.layers.attention.linear.utils import (
-    select_verify_intermediate_state_indices,
-)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -82,8 +79,6 @@ class LightningAttentionBackend(MambaAttnBackendBase):
     - When server init, init_cuda_graph_state will be called first and then init_cuda_graph_capture will be called.
     - For each forward batch, init_replay_cuda_graph will be called first and then replay the graph.
     """
-
-    supports_request_scratch: bool = True
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -155,7 +150,6 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             bs,
             forward_batch.seq_lens,
         )
-        self._carry_request_source(metadata)
         self.forward_metadata.mamba_track_indices = metadata.mamba_track_indices
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -165,19 +159,12 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             metadata.mamba_cache_indices,
             forward_batch,
         )
-        self._carry_request_source(metadata)
         self.forward_metadata.mamba_track_indices = metadata.mamba_track_indices
         self.forward_metadata.track_ssm_h_src = metadata.track_ssm_h_src
         self.forward_metadata.track_ssm_h_dst = metadata.track_ssm_h_dst
         self.forward_metadata.track_ssm_final_src = metadata.track_ssm_final_src
         self.forward_metadata.track_ssm_final_dst = metadata.track_ssm_final_dst
         self.forward_metadata.has_mamba_track_mask = metadata.has_mamba_track_mask
-
-    def _carry_request_source(self, metadata) -> None:
-        # Verify writers and commits read the request source off this metadata.
-        self.forward_metadata.request_rows = metadata.request_rows
-        self.forward_metadata.request_units = metadata.request_units
-        self.forward_metadata.verify_scratch_rows = metadata.verify_scratch_rows
 
     @staticmethod
     def _build_slope_tensor(
@@ -427,16 +414,10 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             )
         elif self.linear_backend == "seg_la":
             intermediate_state_indices = (
-                select_verify_intermediate_state_indices(
-                    torch.arange(
-                        cache_indices.shape[0],
-                        dtype=torch.int32,
-                        device=cache_indices.device,
-                    ),
-                    forward_batch.req_pool_indices,
-                    lambda: cache_indices >= 0,
-                    self.req_to_token_pool.size,
-                    self.forward_metadata.verify_scratch_rows,
+                torch.arange(
+                    cache_indices.shape[0],
+                    dtype=torch.int32,
+                    device=cache_indices.device,
                 )
                 if forward_batch.forward_mode.is_target_verify()
                 else None
@@ -523,7 +504,7 @@ class LightningAttentionBackend(MambaAttnBackendBase):
                 f"linear backend: {self.linear_backend} is not support for now"
             )
 
-        self.track_mamba_state_decode(
+        self._track_mamba_state_decode(
             forward_batch,
             mamba_cache_params.conv[0],
             ssm_states,

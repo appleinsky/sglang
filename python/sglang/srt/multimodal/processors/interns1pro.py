@@ -1,12 +1,14 @@
 import logging
 import time
-from contextlib import nullcontext
 from typing import List, Union
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.interns1pro import InternS1ProForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from sglang.srt.multimodal.processors.qwen_vl import (
+    QwenVLImageProcessor,
+    preprocess_video,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -15,8 +17,6 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
     models = [
         InternS1ProForConditionalGeneration,
     ]
-    # process_mm_data_async below loads media without the preprocess cache.
-    uses_preprocess_cache = False
 
     def get_mm_data(self, prompt, embeddings, img_grid_thw):
         input_ids, offsets = self.build_input_ids(prompt, img_grid_thw)
@@ -59,26 +59,21 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        # a precomputed video is already a processor output; the rest still decode
-        decodes_videos = any(
-            not isinstance(video, dict) for video in base_output.videos or ()
+        if base_output.videos:
+            videos_processed = [
+                await preprocess_video(video, video_config=self.video_config)
+                for video in base_output.videos
+            ]
+            base_output.videos, video_metadata = map(list, zip(*videos_processed))
+
+        preprocess_time = time.perf_counter()
+
+        mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
+            base_output,
+            self.mm_tokens,
+            video_metadata=video_metadata,
+            do_sample_frames=False,
         )
-        async with (
-            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
-        ):
-            if decodes_videos:
-                videos_processed = await self._preprocess_videos(base_output.videos)
-                base_output.videos, video_metadata = map(list, zip(*videos_processed))
-                del videos_processed
-
-            preprocess_time = time.perf_counter()
-
-            mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
-                base_output,
-                self.mm_tokens,
-                video_metadata=video_metadata,
-                do_sample_frames=False,
-            )
 
         process_time = time.perf_counter()
 

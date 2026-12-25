@@ -150,17 +150,9 @@ def is_dspark_spec() -> bool:
 
 def uses_draft_swa_ring() -> bool:
     """Whether the DSpark draft keeps its SWA KV in a per-request ring, so no SWA
-    state is tree-owned under encoder replay. HIP unified_kv keeps the draft SWA in
-    its own (slot, position) ring instead."""
-    if not get_exec().features.enable_encoder_swa_bounded_replay:
-        return False
-    if _is_hip:
-        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-            is_unified_kv_triton,
-        )
-
-        return not is_unified_kv_triton()
-    return True
+    state is tree-owned under encoder replay. The HIP backend still addresses the
+    draft SWA through the target's paged full-to-SWA mapping."""
+    return get_exec().features.enable_encoder_swa_bounded_replay and not _is_hip
 
 
 def get_draft_swa_ring_size(
@@ -242,19 +234,11 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
         )
         if mode == "auto" and not supported:
             return KVLayout.V4, None
-        if not supported:
+        if not supported or mode == "v41_new":
             raise ValueError(
-                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention"
+                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
+                "which reads the block-split v41 layout"
             )
-        if mode == "v41_new":
-            # read only by aiter's opus mla_sparse_prefill_v41 (opus_v41_attention_hip)
-            from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
-                aiter_mla_sparse_prefill_v41,
-            )
-
-            aiter_mla_sparse_prefill_v41()
-
-            return KVLayout.V41_NEW, option
         return KVLayout.V41, option
     if mode == "auto" and not is_sm100:
         return KVLayout.V4, None
@@ -1238,13 +1222,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 RequestWindowSpec,
                 request_window_workspace_rows,
             )
+            from sglang.srt.mem_cache.kv.memory.request_window import (
+                RequestWindowMemory,
+            )
 
             self.swa_kv_pool = None
             self.unified_kv_pool = None
-            window_layout = self._window_kv_layout()
-            memory_cls, window_dtype, row_bytes = self._request_window_config(
-                window_layout, dtype
-            )
             window_spec = RequestWindowSpec.create(
                 num_slots=self.num_req_slots,
                 layers=swa_layer_num,
@@ -1255,12 +1238,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     self.sliding_window,
                     online_mtp_max_draft_tokens or 0,
                 ),
-                kv_layout=window_layout,
-                flat_row_bytes=row_bytes,
+                kv_layout=self._window_kv_layout(),
             )
-            self.request_window_memory = memory_cls(
+            self.request_window_memory = RequestWindowMemory(
                 window_spec,
-                dtype=window_dtype,
+                dtype=dtype,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
             )
@@ -1331,7 +1313,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         if (
             is_draft_worker
-            and (not _is_hip or uses_draft_swa_ring())
+            and not _is_hip
             and self.swa_kv_pool is not None
             and is_dspark_spec()
         ):
@@ -1385,15 +1367,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self._init_compressed_layer_mapping()
 
         self._init_paged_compress_states(enable_memory_saver)
-
-    @property
-    def supports_decode_radix_cache(self) -> bool:
-        """Whether the decode radix cache can share prefix pages in this layout.
-
-        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` separately checks
-        whether the prefix tree accounts for the draft model's KV.
-        """
-        return getattr(self, "_unified_kv", False)
 
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         # Under HiCache the compressed region is loaded H->D per layer; wait for this
@@ -1900,11 +1873,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         :func:`compressed_kv_layout` so backends resolve their row format per
         pool role; the default keeps the model-level value."""
         return self.kv_layout
-
-    def _request_window_config(self, layout, dtype):
-        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
-
-        return RequestWindowMemory, dtype, None
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""

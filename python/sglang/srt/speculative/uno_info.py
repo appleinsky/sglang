@@ -5,7 +5,7 @@ import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
-from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+from sglang.srt.mem_cache.allocation_sizing import spec_decode_alloc_lens
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 
@@ -126,17 +126,17 @@ class UnoDraftInput(SpecInput):
         self.max_top_k = max_top_k
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
 
-        allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+        current_lengths, next_lengths, num_needed_tokens = spec_decode_alloc_lens(
             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
         )
 
         current_cpu = torch.tensor(
-            allocated_lens,
+            current_lengths,
             dtype=torch.int32,
             device="cpu",
         )
         next_cpu = torch.tensor(
-            target_lens,
+            next_lengths,
             dtype=torch.int32,
             device="cpu",
         )
@@ -158,7 +158,7 @@ class UnoDraftInput(SpecInput):
             cur_kv_lens_cpu=current_cpu,
             nxt_kv_lens=next_device,
             nxt_kv_lens_cpu=next_cpu,
-            num_needed_tokens=num_new_tokens,
+            num_needed_tokens=num_needed_tokens,
             batch=batch,
         )
 
@@ -172,7 +172,7 @@ class UnoDraftInput(SpecInput):
         )
         batch.seq_lens_sum = sum(committed_lengths)
         self.reserved_seq_lens_cpu = next_cpu
-        self.reserved_seq_lens_sum = sum(target_lens)
+        self.reserved_seq_lens_sum = sum(next_lengths)
 
     def filter_batch(
         self,

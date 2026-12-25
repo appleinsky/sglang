@@ -8,7 +8,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_group,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
@@ -44,7 +44,6 @@ class GPUWorkerPostTrainingMixin:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
 
-        self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
         success, message = updater.update_weights_from_disk(
             model_path,
@@ -76,7 +75,6 @@ class GPUWorkerPostTrainingMixin:
         except Exception as e:
             return False, f"Failed to deserialize serialized_named_tensors: {e}"
 
-        self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
         return updater.update_weights_from_tensor(
             named_tensors=named_tensors,

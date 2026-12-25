@@ -328,6 +328,7 @@ class _TraceExporterProcess(multiprocessing.Process):
                         self._replay_batch(
                             msg,
                             contexts,
+                            threads_info,
                             TraceCustomIdGenerator,
                             TraceReqContext,
                             TraceSliceContext,
@@ -359,6 +360,7 @@ class _TraceExporterProcess(multiprocessing.Process):
         self,
         msg: Dict[str, Any],
         contexts: Dict[str, tuple],
+        threads_info: Dict[int, TraceThreadInfo],
         TraceCustomIdGenerator: type,
         TraceReqContext: type,
         TraceSliceContext: type,
@@ -539,7 +541,7 @@ class TraceReqContextAsync:
         external_trace_header: Optional[Dict[str, str]] = None,
     ):
         self.rid: str = str(rid)
-        self.trace_level = _trace_mod.get_request_trace_level(external_trace_header)
+        self.trace_level = _trace_mod.get_global_trace_level()
         self.tracing_enable: bool = (
             is_async_tracing_available()
             and _trace_mod.opentelemetry_initialized

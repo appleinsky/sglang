@@ -31,6 +31,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
@@ -62,12 +63,20 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
-        self._replayed_graph_keys: set[ShapeKey] = set()
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group
+        if (
+            self._tp_group.world_size > 1
+            and is_deepseek_v4(cuda_graph_runner.model_runner.model_config.hf_config)
+            and not is_npu_arch35()
+        ):
+            # On A3, initialize HCCP before the graph's first AICPU metadata op.
+            warmup = torch.zeros(1, device=f"npu:{self._device_id}")
+            torch.distributed.all_reduce(warmup, group=self._tp_group.device_group)
+            self._device_module.synchronize()
         self._capture_stream = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
@@ -157,21 +166,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 mla_backend.forward_metadata.seq_lens_cpu_list[: runner.raw_bs]
             )
             return seq_lens + [0] * (runner.bs - len(seq_lens))
-        if forward_batch.forward_mode.is_target_verify() or (
-            forward_batch.forward_mode.is_idle()
-            and runner.model_runner.spec_algorithm.is_dflash()
-        ):
-            # DFlash and NGRAM refresh forward_metadata.seq_lens_cpu_list at
+        if forward_batch.forward_mode.is_target_verify():
+            # Only DFlash refreshes forward_metadata.seq_lens_cpu_list at
             # replay; other algorithms keep the capture-time list, so
             # recompute from the live batch as before — reading the
             # backend list there would replay stale capture-time lengths.
-            # The IDLE arm covers a dflash idle rank replaying the verify
-            # graph with an empty live batch; graph.update must carry the
-            # planned (non-zero) lengths.
-            if (
-                runner.model_runner.spec_algorithm.is_dflash()
-                or runner.model_runner.spec_algorithm.is_ngram()
-            ):
+            if runner.model_runner.spec_algorithm.is_dflash():
                 _attn = runner.attn_backend
                 _meta = getattr(_attn, "forward_metadata", None)
                 _meta_list = getattr(_meta, "seq_lens_cpu_list", None)
@@ -180,7 +180,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if _meta_list is not None:
                 # graph.update must carry the exact KV length already
                 # computed in forward_metadata.seq_lens_cpu_list (it
-                # already includes the draft block); do not
+                # already includes the draft block for DFlash); do not
                 # recompute and double-add here.
                 seq_lens = list(_meta_list)
             else:
@@ -339,16 +339,18 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 bs=runner.bs,
                 raw_bs=runner.raw_bs,
                 num_tokens=runner.bs * runner.captured_req_width,
-                global_num_tokens_cpu=runner._global_num_tokens_for_graph(
-                    runner.bs * runner.captured_req_width
-                ),
                 seq_len_fill_value=runner.seq_len_fill_value,
                 capture_forward_mode=runner.capture_forward_mode,
                 is_encoder_decoder=runner.is_encoder_decoder,
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
-        # Preserve the legacy NPU pre-planned replay key.
-        runner._replay_graph_key = runner._make_graph_key(runner.bs)
+        # Preserve the legacy NPU pre-planned replay key, including any active
+        # LoRA or attention graph variant (e.g. arch22 QSA dense FIA vs sparse).
+        variant_label = runner._resolve_lora_variant(forward_batch)
+        attention_variant = runner._resolve_attention_variant(forward_batch, runner.bs)
+        runner._replay_graph_key = runner._make_graph_key(
+            runner.bs, variant_label, attention_variant
+        )
         return True
 
     @contextmanager
@@ -425,12 +427,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             else empty_context()
         )
         with record_ctx:
-            self._capture_one(shape_key, forward_fn, post_warmup_hook)
+            self._capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
 
     def _capture_one(
         self,
         shape_key: ShapeKey,
         forward_fn: Callable[[], Any],
+        capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         import torch_npu  # noqa: F401  (verifies NPU availability)
@@ -462,23 +465,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph,
             pool=self._pool,
             stream=self._capture_stream,
-            auto_dispatch_capture=(
-                # [NPU QSA block path] QSA updates lengths in place before replay,
-                # so capture can skip the setup for CPU calls to graph.update().
-                not self._uses_npu_qsa_block_path()
-            ),
+            auto_dispatch_capture=True,
         ):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
-        self._replayed_graph_keys.discard(shape_key)
         self._outputs[shape_key] = out
-
-    def _uses_npu_qsa_block_path(self) -> bool:
-        """Check whether the full-attention backend uses the NPU QSA block path."""
-        backend = getattr(self._decode_runner, "attn_backend", None)
-        full_attention = getattr(backend, "full_attn_backend", backend)
-        return getattr(full_attention, "use_npu_qsa_block_path", False)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -494,11 +486,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None and (
-            # [NPU QSA block path] The Triton fast path writes this batch's lengths
-            # in place. The fallback fills the same buffers. Skip the CPU update.
-            not self._uses_npu_qsa_block_path()
-        ):
+        if runner is not None:
             from sglang.srt.speculative import (
                 multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
             )
@@ -519,9 +507,43 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             hf_config = runner.model_runner.model_config.hf_config
             attn_backend = getattr(runner, "attn_backend", None)
             full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+            attention_variant = getattr(shape_key, "attention_variant", None)
+            if attention_variant == "qsa_dense_fia":
+                from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+                    EAGLEDraftCudaGraphRunner,
+                )
+
+                if isinstance(runner, EAGLEDraftCudaGraphRunner):
+                    cpu_update_input = self._build_eagle_draft_update_payload(
+                        static_forward_batch
+                    )
+                    return self.replay_with_input_update(
+                        shape_key, seq_lens=None, cpu_update_input=cpu_update_input
+                    )
+                return self.replay_with_input_update(
+                    shape_key,
+                    seq_lens=self._qsa_dense_fia_update_lengths(static_forward_batch),
+                    attr_name="actual_seq_lengths_kv",
+                    attr_type=[],
+                )
+            if attention_variant == "qsa_sparse":
+                self._graphs[shape_key].replay()
+                return self._outputs[shape_key]
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
+                needs_cpu_seq_lens = False
+            # QSA without dense FIA has no FIA nodes in the captured graph.
+            if attention_variant is None and (
+                getattr(full_attn_backend, "qsa_profile", None) is not None
+                or (
+                    getattr(full_attn_backend, "attn_backends", None)
+                    and getattr(
+                        full_attn_backend.attn_backends[0], "qsa_profile", None
+                    )
+                    is not None
+                )
+            ):
                 needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
@@ -562,6 +584,21 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 
+    def _qsa_dense_fia_update_lengths(self, forward_batch):
+        runner = self._decode_runner
+        if forward_batch.forward_mode.is_target_verify():
+            width = int(runner.captured_req_width)
+            if forward_batch.seq_lens_cpu is not None:
+                base_list = forward_batch.seq_lens_cpu[: runner.raw_bs].tolist()
+            else:
+                base_list = forward_batch.seq_lens[: runner.raw_bs].cpu().tolist()
+            seq_lens = [int(b) + d for b in base_list for d in range(1, width + 1)]
+            pad_rows = (runner.bs - runner.raw_bs) * width
+            if pad_rows > 0:
+                seq_lens.extend([0] * pad_rows)
+            return seq_lens
+        return self._decode_update_lengths(forward_batch)
+
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
         seq_lens = forward_batch.seq_lens_cpu.tolist() + [0] * (
             runner.bs - runner.raw_bs
@@ -575,12 +612,15 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         # is written to KV per step); padding rows carry 0 so attention
         # skips them.
         attr_name = self.get_update_attr_name()
-        cpu_update_input = []
-        for step in range(runner.speculative_num_steps - 1):
-            seq_lens_cpu = forward_batch.seq_lens_cpu[: runner.raw_bs] + step + 1
-            seq_lens = seq_lens_cpu.tolist() + [0] * (runner.bs - runner.raw_bs)
-            cpu_update_input.append({attr_name: seq_lens})
-        return cpu_update_input
+        if forward_batch.seq_lens_cpu is not None:
+            base_list = forward_batch.seq_lens_cpu[: runner.raw_bs].tolist()
+        else:
+            base_list = forward_batch.seq_lens[: runner.raw_bs].cpu().tolist()
+        pad = [0] * (runner.bs - runner.raw_bs)
+        return [
+            {attr_name: [int(b) + step + 1 for b in base_list] + pad}
+            for step in range(runner.speculative_num_steps - 1)
+        ]
 
     def replay_with_input_update(
         self,
@@ -592,10 +632,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         """Rebind seq_lens on the recorded NPU graph, then replay.
 
-        The first replay waits for host updates to avoid a startup race.
-        Later replays overlap host updates with device execution, whose
-        captured external events guard consumption of the updated KV lengths.
-        Used when the model is not deepseek-nsa.
+        NPUGraph.update must complete before replay can consume the updated
+        KV lengths. Used when the model is not deepseek-nsa.
 
         Two calling conventions:
         1. (legacy) seq_lens + attr_name + attr_type:
@@ -616,14 +654,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
-        if shape_key not in self._replayed_graph_keys:
-            # Finish the host update before the first replay of this graph.
-            update_future.result()
-            graph.replay()
-            self._replayed_graph_keys.add(shape_key)
-        else:
-            graph.replay()
-            update_future.result()
+        graph.replay()
+        update_future.result()
 
         fence = self._device_module.Event()
         fence.record()
@@ -636,7 +668,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
-        self._replayed_graph_keys.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

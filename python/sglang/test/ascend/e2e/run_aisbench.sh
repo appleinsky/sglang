@@ -23,8 +23,7 @@ show_usage() {
     echo "  --prefix-hit-rate   Prefix cache hit rate (if >0, run prefix cache test; default: 0)"
     echo "  --request_rate      Request rate for prefix cache test (default: 0)"
     echo "  --repeat_rate       Repeat rate for prefix cache test (default: 0)"
-    echo "  --dp                Data parallelism for prefix cache test (default: 1)"
-    echo "  --prefix_num        Number of prefixes for prefix cache test (optional)"
+    echo "  --dp                Data parallelism for prefix cache test (default: 2)"
     echo "  --generation-kwargs Custom generation kwargs dict string (overrides defaults based on mode)"
     echo "                      Example: 'dict(temperature=0.5, top_k=10, top_p=0.95, seed=None, repetition_penalty=1.03)'"
     echo ""
@@ -52,7 +51,6 @@ INTERNAL_TEMPLATE_DIR="/root/.cache/.cache/aisbench_auto_tools_prefix-master"
 REQUEST_RATE=0
 REPEAT_RATE=0
 DP=1
-PREFIX_NUM=""
 
 GENERATION_KWARGS=""
 
@@ -116,10 +114,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --repeat_rate)
             REPEAT_RATE="$2"
-            shift 2
-            ;;
-        --prefix_num)
-            PREFIX_NUM="$2"
             shift 2
             ;;
         --generation-kwargs)
@@ -621,11 +615,7 @@ EOF
 
             # The toolkit opens default_api.py relative to the cwd and writes
             # temp artifacts there, so run from inside the copied toolkit dir.
-            PREFIX_NUM_ARG=""
-            if [ -n "${PREFIX_NUM}" ]; then
-                PREFIX_NUM_ARG="--prefix_num ${PREFIX_NUM}"
-            fi
-            PREFIX_TEST_CMD="cd ${INTERNAL_TEMPLATE_DIR} && python3 aisbench_test.py --input_len ${INPUT_LEN} --output_len ${OUTPUT_LEN} --data_num ${NUM_PROMPTS} --concurrency ${BATCH_SIZE} --request_rate ${REQUEST_RATE} --dataset_type prefix_cache ${PREFIX_NUM_ARG} --repeat_rate ${TOOLKIT_REPEAT_RATE} --prefix_test --dp ${DP}"
+            PREFIX_TEST_CMD="cd ${INTERNAL_TEMPLATE_DIR} && python3 aisbench_test.py --input_len ${INPUT_LEN} --output_len ${OUTPUT_LEN} --data_num ${NUM_PROMPTS} --concurrency ${BATCH_SIZE} --request_rate ${REQUEST_RATE} --dataset_type prefix_cache --repeat_rate ${TOOLKIT_REPEAT_RATE} --prefix_test --dp ${DP}"
             echo "Executing: ${PREFIX_TEST_CMD}"
 
             source ${PYTHON_ENV_FOR_AISBENCH}/bin/activate

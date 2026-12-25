@@ -3,6 +3,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
+
 
 @triton.jit
 def softcap_inplace_logits_kernel(
@@ -88,6 +92,9 @@ def softcap_to_float32_logits(logits, final_logit_softcapping, output):
 
 def cast_to_float32_logits(logits, output):
     """Write FP32 logits to an equally shaped, row-contiguous output."""
+    if _is_npu and output.dtype == torch.float32 and output.shape == logits.shape:
+        output.copy_(logits)
+        return output
     return _softcap_logits(logits, None, output)
 
 
@@ -123,14 +130,14 @@ def _gathered_softcap_logits_kernel(
 
 def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     """Softcap rank-major all-gathered logits ``[world, tokens, shard]`` into
-    vocab-major FP32 ``output[rows, :vocab]`` for the first ``rows`` tokens in one
-    pass; with ``final_logit_softcapping`` None it only casts."""
+    vocab-major FP32 ``output[tokens, :vocab]`` in one pass; with
+    ``final_logit_softcapping`` None it only casts."""
     world, num_tokens, shard_width = gathered.shape
-    num_rows, vocab_size = output.shape
+    vocab_size = output.shape[1]
     assert gathered.is_contiguous() and output.stride(1) == 1
-    assert num_rows <= num_tokens and vocab_size <= world * shard_width
+    assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
     BLOCK_SIZE = 1024
-    grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_rows)
+    grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_tokens)
     _gathered_softcap_logits_kernel[grid](
         gathered,
         output,

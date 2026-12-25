@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-from types import MappingProxyType
 from typing import (
     Dict,
     List,
@@ -40,32 +38,10 @@ class Model(msgspec.Struct):
         doc="Whether weight loading overlaps startup.",
     )
 
-    # Runtime-only binding: a runner's model scope selects its role's resolved
-    # layout; a caller that builds a model without a runner binds it itself.
-    # None outside a model scope.
+    # Runtime-only binding: loaders/runners scope the immutable model-owned value.
     shared_experts = Derived(
-        doc="Shared-expert layout (SharedExpertsConfig) of the model being constructed or executed.",
-        default=None,
-    )
-
-    execution_configs = Derived(
-        doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
-        default=MappingProxyType({}),
-    )
-    # Runtime-only: the MoE choices (MoeBackends) of the model being built or
-    # executed, selected by a model scope. None outside one.
-    moe_backends = Derived(
-        doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
-        default=None,
-    )
-    # Runtime-only binding: a runner's model scope selects its model's entry.
-    linear_attn_backends = Derived(
-        doc=(
-            "Linear-attention kernels (LinearAttnBackends) of the model being "
-            "built or executed; None outside a model scope or for a model "
-            "without linear attention."
-        ),
-        default=None,
+        fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
+        doc="Shared-expert layout of the model being constructed or executed.",
     )
 
     # -------------------------------------------------------------------------
@@ -173,9 +149,7 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 'Which model-config parser to use. "auto" picks "mistral" '
-                "via the is_mistral_model name heuristic or when the checkpoint "
-                "ships params.json with no config.json or with Mistral-native "
-                'consolidated weights, else "hf" '
+                'via the is_mistral_model name heuristic, else "hf" '
                 "(AutoConfig over config.json). Plugins can register additional "
                 "parsers via @register_model_config_parser."
             )
@@ -185,24 +159,6 @@ class Model(msgspec.Struct):
         str,
         "A dictionary in JSON string format used to override default model configurations.",
     ] = "{}"
-    training_free_loop: A[
-        Optional[str],
-        Arg(
-            help=(
-                "Training-free looped transformer (arXiv:2605.23872), as a JSON "
-                "object: iterate decoder layers [start, end) k times at inference "
-                "with the anchored damped-Euler update. Keys: start, end, k "
-                '(default 2), mode ("block": the window per iteration, default; '
-                '"layer": each layer k times), anchor_beta (default 0.0), '
-                'decode_mode ("full": decode steps loop too, default; "bypass": '
-                'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
-                '"last"; "last_iteration", default). Example: '
-                '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
-                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
-                "models fail at startup. Default: off."
-            )
-        ),
-    ] = None
     inkling2_loop_num_passes: A[
         Optional[int],
         Arg(
@@ -279,13 +235,7 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help=(
-                'Data type for kv cache storage. "auto" resolves per model and '
-                "hardware: the model data type, unless the checkpoint declares "
-                "an FP8 KV cache or the model sets its own default. On CUDA, "
-                "DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on "
-                "SM100 and newer when the checkpoint allows FP8 KV and has no "
-                "attention sinks, and to bfloat16 otherwise. Pin a dtype when "
-                "comparing precision. "
+                'Data type for kv cache storage. "auto" will use model data type. '
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
@@ -304,44 +254,17 @@ class Model(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
-    kv_cache_dtype_skip_layers: A[
-        Optional[List[str]],
-        Arg(
-            help=(
-                "Layers that keep the model data type in the KV cache while "
-                "the other layers use --kv-cache-dtype. Accepts "
-                '"sliding_window", or the 0-based indices of exactly the '
-                "sliding-window layers of a hybrid sliding-window model. "
-                "Requires --kv-cache-dtype fp8_e4m3 and the trtllm_mha "
-                "attention backend on NVIDIA Blackwell (SM100)."
-            ),
-            nargs="+",
-        ),
-    ] = None
     indexer_kv_cache_dtype: A[
         Optional[str],
         Arg(
             help=(
                 "Quantization recipe for the DSA lightning-indexer KV cache "
-                "(Ascend NPU only). None inherits from --kv-cache-dtype: an "
-                "FP8 KV cache uses block-32 MXFP8 with E8M0 scales "
-                "(quant_lightning_indexer quant_mode 3, the default behavior); "
-                "an INT8 KV cache uses the INT8 indexer (v1 "
-                "npu_quant_lightning_indexer, quant_mode 0); any other KV "
-                "cache dtype leaves the quantized indexer disabled. "
-                '"int8" stores the indexer keys in INT8 with FP16 scales and '
-                "requires a non-FP8 main KV cache (e.g. the A2 INT8 DSA "
-                'record); "fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
-                'scales (quant_mode 1); "mxfp8" selects block-32 MXFP8 with '
-                'E8M0 scales (quant_mode 3); "fp4_e2m1" selects block-32 '
-                "MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
-                "fp4_e2m1 recipes require an arch35 NPU; they pair with "
-                "--kv-cache-dtype=fp8_e4m3 and may also be combined with a "
-                "bf16 main cache, where only the indexer cache is "
-                "quantized."
+                "(Ascend NPU only). None disables the quantized indexer cache "
+                'and keeps the default indexer behavior. "int8" stores the '
+                "indexer keys in INT8 with FP16 scales to speed up the "
+                "lightning indexer."
             ),
-            choices=["int8", "fp8_e4m3", "mxfp8", "fp4_e2m1"],
-            resolvable=True,
+            choices=["int8"],
         ),
     ] = None
     qsa_indexer_dtype: A[
@@ -426,12 +349,9 @@ class Model(msgspec.Struct):
         "Disable mmap while loading weight using safetensors.",
     ] = False
     weight_loader_prefetch_checkpoints: A[
-        Optional[bool],
-        Arg(
-            help="Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems from N*checkpoint to 1*checkpoint. When unset, auto-enables on shared filesystems when the checkpoint fits in available RAM; pass --weight-loader-prefetch-checkpoints or --no-weight-loader-prefetch-checkpoints to override. When enabled, multi-threaded safetensors loading is disabled by default; set enable_multithread_load=true in --model-loader-extra-config to keep it.",
-            action=argparse.BooleanOptionalAction,
-        ),
-    ] = None
+        bool,
+        "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",
+    ] = False
     weight_loader_prefetch_num_threads: A[
         int, "Number of threads per rank for checkpoint prefetching (default: 4)."
     ] = 4
@@ -534,7 +454,7 @@ class Model(msgspec.Struct):
         Arg(
             help="How the weight cache daemon shares weights with engines: "
             "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
+            "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
             "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "

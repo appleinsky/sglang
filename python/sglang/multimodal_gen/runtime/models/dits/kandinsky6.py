@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
-from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     gather_seq,
     shard_like,
     shard_seq,
@@ -46,13 +46,12 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.numerics_policy import uses_aten_rms_norm
 from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
@@ -301,16 +300,12 @@ def _apply_rotary(
 
 
 class Kandinsky6QKNorm(nn.RMSNorm):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._fuse_weight = self.normalized_shape == (128,) and uses_aten_rms_norm()
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             x.is_cuda
             and torch.version.hip is None
             and x.dtype == torch.float32
-            and self._fuse_weight
+            and self.normalized_shape == (128,)
             and not torch.is_grad_enabled()
         ):
             # matching dtypes enables native fusion without changing parameter
@@ -371,7 +366,6 @@ class Kandinsky6Attention(nn.Module):
         )
         self.attention = USPAttention(
             num_heads=self.local_num_heads,
-            global_num_heads=self.num_heads,
             head_size=head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,

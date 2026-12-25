@@ -75,15 +75,12 @@ def attention_input_scope(
         "rel_bias",
         "q_descale",
         "idx_q",
-        "sdsa_index_q",
-        "mqa_index_q",
-        "mqa_index_weights",
         "mxfp8_norm_rope_positions",
         "mxfp8_norm_rope_temp_scale",
     ):
         if kwargs.get(name) is not None:
             kwargs[name] = kwargs[name][:query_tokens]
-    for name in _KEY_ROW_KWARGS:
+    for name in ("k_rope", "k_descale", "v_descale", "idx_k", "idx_v"):
         if kwargs.get(name) is not None:
             kwargs[name] = kwargs[name][:kv_tokens]
     if kwargs.get("aux_tensors") is not None:
@@ -160,24 +157,9 @@ _PER_ROW_EXTRA_KWARGS = (
     "v_descale",
     "mxfp8_norm_rope_positions",
     "mxfp8_norm_rope_temp_scale",
-    "sdsa_index_q",
-    "sdsa_index_k",
-    "mqa_index_q",
-    "mqa_index_k",
-    "mqa_index_weights",
 )
 # The per-row inputs that follow K and V rather than the queries.
-_KEY_ROW_KWARGS = frozenset(
-    {
-        "k_rope",
-        "k_descale",
-        "v_descale",
-        "idx_k",
-        "idx_v",
-        "sdsa_index_k",
-        "mqa_index_k",
-    }
-)
+_KEY_ROW_KWARGS = frozenset({"k_rope", "k_descale", "v_descale", "idx_k", "idx_v"})
 
 
 def padded_extend_real_tokens(

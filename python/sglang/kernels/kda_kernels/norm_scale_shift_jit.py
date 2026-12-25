@@ -33,11 +33,10 @@ def _sm103(device: torch.device) -> bool:
     )
 
 
-def _supports_nvfp4_resnorm(device: torch.device, has_input_bias: bool) -> bool:
-    capability = torch.cuda.get_device_capability(device)
-    if has_input_bias:
-        return capability[0] == 10
-    return torch.version.cuda is not None and capability == (12, 0)
+def _blackwell_sm10x(device: torch.device) -> bool:
+    return (
+        torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 10
+    )
 
 
 def _nss_activation(t, like=None) -> bool:
@@ -342,20 +341,17 @@ def try_fused_scale_residual_norm_scale_shift_nvfp4(
     if not (
         _nss_activation(x)
         and _nss_activation(residual, x)
-        and _supports_nvfp4_resnorm(x.device, input_bias is not None)
+        and _blackwell_sm10x(x.device)
     ):
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
 
     gate = _row_bf16(gate, x.device)
-    if input_bias is not None:
-        input_bias = _row_bf16(input_bias, x.device)
-        if input_bias is None:
-            return None
+    input_bias = _row_bf16(input_bias, x.device)
     scale = _row_bf16(scale, x.device)
     shift = _row_bf16(shift, x.device)
-    if gate is None or scale is None or shift is None:
+    if input_bias is None or gate is None or scale is None or shift is None:
         return None
     if not (
         isinstance(global_scale, torch.Tensor)

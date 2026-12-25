@@ -10,10 +10,6 @@ from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _dequant_e4m3fn_to_float32,
 )
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 _NPU_ARCH35_MXFP8_BLOCK_SIZE = 32
 
@@ -145,7 +141,9 @@ def _layout_npu_arch35_e4m3_weights(
             block_k, dim=1
         )[:, :k_dim]
         bf16 = (_dequant_e4m3fn_to_float32(weight[r0:r1]) * s).to(torch.bfloat16)
-        qw_c, ws_c = npu_quant_ops.dynamic_mx_quant(bf16, dst_type=torch.float8_e4m3fn)
+        qw_c, ws_c = torch.ops.npu.npu_dynamic_mx_quant(
+            bf16, dst_type=torch.float8_e4m3fn
+        )
         qw[r0:r1] = qw_c
         if w_scale is None:
             w_scale = torch.empty(
@@ -159,12 +157,16 @@ def _layout_npu_arch35_e4m3_weights(
 
     # Layout mirrors _layout_npu_arch35_ue8m0_weights: weight [in, out] and
     # scale [in//64, out, 2] as strided transpose views — DO NOT call
-    # .contiguous() (the Ascend 950 kernel scans the row-major source K-major).
+    # .contiguous(). Cold-L2 HBM profiling on Ascend 950PR confirms strided
+    # views are faster on both large prefill (-31ms at c=16) and decode.
     layer.weight.data = qw.transpose(0, 1)
     if w_scale.dim() == 2:
         # Older torch_npu builds return [out, in//32]; reshape to 3D.
         w_scale = w_scale.reshape(w_scale.shape[0], w_scale.shape[1] // 2, 2)
     layer.weight_scale_inv.data = w_scale.transpose(0, 1)
+    # Drain per-layer async requant ops so CachingHostAllocator recycles pinned
+    # scalar host buffers instead of accumulating across all layers until OOM.
+    torch.npu.synchronize()
 
 
 def _layout_npu_arch35_ue8m0_weights(

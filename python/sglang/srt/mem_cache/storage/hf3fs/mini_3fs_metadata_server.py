@@ -7,15 +7,15 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import meteorjson
+import orjson
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import ORJSONResponse
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import Hf3fsMetadataInterface
-from sglang.srt.utils.json_response import ORJSONResponse
 
 # --- Configuration ---
 logging.basicConfig(
@@ -228,9 +228,9 @@ class Hf3fsMetadataServer:
         return self.state.ranks[key]
 
     async def _read_json(self, request: Request) -> dict:
-        """Parse request JSON with meteorjson."""
+        """Parse request JSON using orjson if available."""
         body = await request.body()
-        return meteorjson.loads(body)
+        return orjson.loads(body)
 
     def _json_response(self, content: dict):
         """Return ORJSONResponse when available to bypass jsonable_encoder."""
@@ -356,13 +356,13 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
         try:
             url = f"{self.base_url}/{endpoint}"
             headers = {"Content-Type": "application/json"}
-            payload = meteorjson.dumps(json_data)  # type: ignore[union-attr]
+            payload = orjson.dumps(json_data)  # type: ignore[union-attr]
             response = self._session.post(url, data=payload, headers=headers)
             response.raise_for_status()
 
             if response.status_code == 204 or not response.content:
                 return {}
-            return meteorjson.loads(response.content)  # type: ignore[union-attr]
+            return orjson.loads(response.content)  # type: ignore[union-attr]
         except requests.exceptions.RequestException as e:
             logging.error(f"Failed to POST to {endpoint} after retries: {e}")
             raise RuntimeError(f"Failed to connect to metadata server: {e}") from e

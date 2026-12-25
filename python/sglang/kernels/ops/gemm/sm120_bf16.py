@@ -13,11 +13,10 @@ import torch
 
 
 def linear_bf16_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    # ``gemm(..., out=)`` exists in every supported quack; newer quack removed ``gemm_out``.
-    from quack.gemm_interface import gemm
+    from quack.gemm_interface import gemm_out
 
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    gemm(x, weight.T, out=out, tuned=True, split_k=None)
+    gemm_out(x, weight.T, out, tuned=True, split_k=None)
     return out
 
 

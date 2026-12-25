@@ -3,6 +3,7 @@ from typing import Union
 
 import torch
 from fastapi import Request
+from fastapi.responses import ORJSONResponse
 
 from sglang.srt.entrypoints.openai.protocol import (
     ErrorResponse,
@@ -11,7 +12,6 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
-from sglang.srt.utils.json_response import ORJSONResponse
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,6 @@ class OpenAIServingScore(OpenAIServingBase):
                     )
                 )
 
-            _, lora_path = self._parse_model_parameter(request.model)
             result = await self.tokenizer_manager.score_request(
                 query=request.query,
                 items=request.items,
@@ -93,7 +92,6 @@ class OpenAIServingScore(OpenAIServingBase):
                 temperature=request.temperature,
                 return_token_logprobs=request.return_token_logprobs,
                 rid=request.rid,
-                lora_path=lora_path,
             )
 
             # pooled_hidden_states is flat (pointwise / single-set setwise) or

@@ -59,11 +59,11 @@ class UnoCublasLoRABackend(TritonLoRABackend):
 
     def __init__(
         self,
-        max_device_loras: int,
+        max_loras_per_batch: int,
         device: torch.device,
         **kwargs,
     ):
-        super().__init__(max_device_loras, device, **kwargs)
+        super().__init__(max_loras_per_batch, device, **kwargs)
         # Different CUDA-graph runners may capture and replay on different main
         # streams. Give each main stream its own LoRA-A side stream so concurrently
         # replayed graphs do not serialize or interfere through one shared stream.

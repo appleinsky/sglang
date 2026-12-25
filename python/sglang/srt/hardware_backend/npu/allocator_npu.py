@@ -1,23 +1,17 @@
-from functools import cache
-from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
 from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     alloc_extend_naive,
 )
 from sglang.srt.mem_cache.utils import get_num_new_pages
-from sglang.srt.utils.triton_utils import next_power_of_2
+from sglang.srt.utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
-
-
-@cache
-def _accepts_num_new_pages(alloc_extend_indices):
-    return "num_new_pages" in signature(alloc_extend_indices).parameters
 
 
 class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
@@ -62,29 +56,31 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages_item > len(self.free_pages):
             return None
 
-        from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
+        if num_new_pages_item < 200 and not is_npu_arch10():
+            from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
-        out_indices = torch.empty(
-            (extend_num_tokens,),
-            dtype=torch.int32,
-            device=self.device,
-        )
-        args = (
-            prefix_lens,
-            seq_lens,
-            last_loc,
-            self.free_pages,
-            self.page_size,
-            out_indices,
-        )
-        if _accepts_num_new_pages(alloc_extend_indices):
-            alloc_extend_indices(
-                *args, extend_num_tokens, num_new_pages=num_new_pages_item
+            out_indices = torch.empty(
+                (extend_num_tokens,),
+                dtype=torch.int64,
+                device=self.device,
             )
-        elif num_new_pages_item < 200 and self.page_size.bit_count() == 1:
-            # Older wheels use the extension bound as a constexpr and require power-of-two pages.
-            alloc_extend_indices(*args, next_power_of_2(extend_num_tokens))
+            max_num_extend_tokens = next_power_of_2(extend_num_tokens)
+            alloc_extend_indices(
+                prefix_lens,
+                seq_lens,
+                last_loc,
+                self.free_pages,
+                self.page_size,
+                out_indices,
+                max_num_extend_tokens,
+            )
+
         else:
+            out_indices = torch.empty(
+                (extend_num_tokens,),
+                dtype=torch.int32,
+                device=self.device,
+            )
             alloc_extend_naive(
                 prefix_lens,
                 seq_lens,
@@ -99,7 +95,7 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             assert len(torch.unique(out_indices)) == len(out_indices)
 
         self.free_pages = self.free_pages[num_new_pages_item:]
-        return out_indices
+        return out_indices.int()
 
     def alloc_decode(
         self,

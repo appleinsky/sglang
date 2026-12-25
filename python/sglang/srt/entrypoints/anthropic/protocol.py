@@ -56,7 +56,6 @@ class AnthropicUsage(BaseModel):
 class TextBlock(BaseModel):
     type: Literal["text"] = "text"
     text: str
-    cache_control: Optional[dict[str, Any]] = None
 
 
 class ImageBlock(BaseModel):
@@ -92,78 +91,12 @@ class ToolReferenceBlock(BaseModel):
     id: Optional[str] = None
 
 
-class McpToolReference(BaseModel):
-    type: Literal["mcp_tool_reference"]
-    server_name: str
-    name: str
-
-
-class McpToolsetReference(BaseModel):
-    type: Literal["mcp_toolset_reference"]
-    server_name: str
-
-
-class ToolDefinition(BaseModel):
-    """A tool given by value: `definition` is a `tools` entry."""
-
-    type: Literal["tool_definition"]
-    definition: dict[str, Any]
-
-
-class ToolAdditionBlock(BaseModel):
-    """Anthropic beta block: a ``system`` message offers a tool from its position
-    on. Rendered through deepseek-recipe, which reads only a ``tool_reference``
-    target."""
-
-    type: Literal["tool_addition"] = "tool_addition"
-    tool: Annotated[
-        Union[
-            ToolReferenceBlock, McpToolReference, McpToolsetReference, ToolDefinition
-        ],
-        Field(discriminator="type"),
-    ]
-    cache_control: Optional[dict[str, Any]] = None
-
-
-class ToolRemovalBlock(BaseModel):
-    """Anthropic beta block: a ``system`` message withdraws a tool."""
-
-    type: Literal["tool_removal"] = "tool_removal"
-    tool: Annotated[
-        Union[ToolReferenceBlock, McpToolReference, McpToolsetReference],
-        Field(discriminator="type"),
-    ]
-    cache_control: Optional[dict[str, Any]] = None
-
-
 class SearchResultBlock(BaseModel):
     type: Literal["search_result"] = "search_result"
     # ``source`` here is a URL/identifier string (unlike ImageBlock.source).
     source: Optional[Union[str, dict[str, Any]]] = None
     title: Optional[str] = None
     content: Optional[list[dict[str, Any]]] = None
-
-
-class ServerToolUseBlock(BaseModel):
-    """A web tool call the server ran itself, reported to the caller."""
-
-    type: Literal["server_tool_use"] = "server_tool_use"
-    id: str
-    name: str
-    input: dict[str, Any] = Field(default_factory=dict)
-
-
-class WebSearchToolResultBlock(BaseModel):
-    type: Literal["web_search_tool_result"] = "web_search_tool_result"
-    tool_use_id: str
-    # A list of ``web_search_result`` items, or one error object.
-    content: Union[list[dict[str, Any]], dict[str, Any]]
-
-
-class WebFetchToolResultBlock(BaseModel):
-    type: Literal["web_fetch_tool_result"] = "web_fetch_tool_result"
-    tool_use_id: str
-    content: dict[str, Any]
 
 
 class ThinkingBlock(BaseModel):
@@ -183,12 +116,7 @@ AnthropicContentBlock = Annotated[
         ImageBlock,
         ToolUseBlock,
         ToolResultBlock,
-        ServerToolUseBlock,
-        WebSearchToolResultBlock,
-        WebFetchToolResultBlock,
         ToolReferenceBlock,
-        ToolAdditionBlock,
-        ToolRemovalBlock,
         SearchResultBlock,
         ThinkingBlock,
         RedactedThinkingBlock,
@@ -200,8 +128,6 @@ AnthropicContentBlock = Annotated[
 class AnthropicMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
     content: Union[str, list[AnthropicContentBlock]]
-    clear_at: Optional[Literal["next_user_message", "never"]] = None
-    output_config: Optional[dict[str, Any]] = None
 
 
 # ---------- Tools (discriminated by ``type`` family) ----------
@@ -238,26 +164,9 @@ class AnthropicWebSearchTool(BaseModel):
     name: Literal["web_search"] = "web_search"
     description: Optional[str] = None
     defer_loading: Optional[bool] = None
-    max_uses: Optional[int] = Field(default=None, ge=1)
+    max_uses: Optional[int] = None
     allowed_domains: Optional[list[str]] = None
     blocked_domains: Optional[list[str]] = None
-    user_location: Optional[dict[str, Any]] = None
-
-
-class AnthropicWebFetchTool(BaseModel):
-    """Anthropic ``web_fetch_*`` server tool family.
-
-    Declared on its own, it allows page fetching without web search.
-    """
-
-    type: str = Field(pattern=r"^web_fetch_\d{8}$")
-    name: Literal["web_fetch"] = "web_fetch"
-    description: Optional[str] = None
-    defer_loading: Optional[bool] = None
-    max_uses: Optional[int] = Field(default=None, ge=1)
-    allowed_domains: Optional[list[str]] = None
-    blocked_domains: Optional[list[str]] = None
-    max_content_tokens: Optional[int] = Field(default=None, ge=1)
 
 
 class AnthropicComputerTool(BaseModel):
@@ -305,8 +214,6 @@ def _tool_discriminator(v) -> str:
         return "custom"
     if t.startswith("web_search_"):
         return "web_search"
-    if t.startswith("web_fetch_"):
-        return "web_fetch"
     if t.startswith("computer_"):
         return "computer"
     if t.startswith("bash_"):
@@ -320,7 +227,6 @@ AnthropicTool = Annotated[
     Union[
         Annotated[AnthropicCustomTool, Tag("custom")],
         Annotated[AnthropicWebSearchTool, Tag("web_search")],
-        Annotated[AnthropicWebFetchTool, Tag("web_fetch")],
         Annotated[AnthropicComputerTool, Tag("computer")],
         Annotated[AnthropicBashTool, Tag("bash")],
         Annotated[AnthropicTextEditorTool, Tag("text_editor")],
@@ -335,7 +241,6 @@ def is_server_tool(tool) -> bool:
         tool,
         (
             AnthropicWebSearchTool,
-            AnthropicWebFetchTool,
             AnthropicComputerTool,
             AnthropicBashTool,
             AnthropicTextEditorTool,

@@ -28,17 +28,6 @@ def _checkpoint_kv_cache_quant_algo(hf_config: Any):
     return None
 
 
-def _dflash_draft_kind(cfg: Any):
-    if (cfg.speculative_algorithm or "").upper() != "DFLASH":
-        return None
-    if cfg.speculative_draft_model_path is None:
-        return "dflash"
-    from sglang.srt.arg_groups.speculative_hook import _load_draft_hf_config
-    from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
-
-    return "dmtp" if is_dmtp_draft_config(_load_draft_hf_config(cfg)) else "dflash"
-
-
 @_register_for("Qwen4ExpForConditionalGeneration")
 def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     """Compressed QSA must own ``page_size`` here,
@@ -63,16 +52,23 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
     if cfg.ple_offload_embedding is None:
         import torch
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
 
         overrides["ple_offload_embedding"] = (
-            get_platform().is_cuda
-            and model_config_of(server_args).dtype == torch.bfloat16
+            (
+                get_platform().is_cuda
+                and model_config_of(server_args).dtype == torch.bfloat16
+            )
+            or is_npu_arch10()
         )
 
     text_config = getattr(hf_config, "text_config", hf_config)
-    if cfg.enable_layernorm_sp and text_config.num_experts is None:
+    if cfg.enable_layernorm_sp and getattr(text_config, "num_experts", None) is None:
         raise ValueError("--enable-layernorm-sp does not support dense Qwen4-Exp yet")
-    if text_config.num_experts is not None and cfg.moe_dense_tp_size == 1:
+    if (
+        getattr(text_config, "num_experts", None) is not None
+        and cfg.moe_dense_tp_size == 1
+    ):
         overrides["moe_dense_tp_size"] = None
 
     if get_platform().is_sm100 and cfg.attention_backend is None:
@@ -117,7 +113,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     fp4_kv_supported = platform.is_cuda and platform.is_blackwell
     fp4_kv_unsupported_features = (
         cfg.attn_cp_size > 1
-        or cfg.enable_megakernel
+        or cfg.enable_nvidia_megakernel
         or cfg.disaggregation_mode != "null"
         or cfg.enable_hierarchical_cache
         or cfg.enable_lmcache
@@ -125,7 +121,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     draft_kv_cache_dtype = cfg.speculative_draft_kv_cache_dtype
     if draft_kv_cache_dtype == "auto":
         draft_kv_cache_dtype = None
-    dflash_draft = _dflash_draft_kind(cfg)
     kv_cache_dtype = cfg.kv_cache_dtype
     if (
         kv_cache_dtype == "auto"
@@ -137,11 +132,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         and not fp4_kv_unsupported_features
         and not cfg.prefill_only_disable_kv_cache
         and cfg.dcp_size <= 1
-        and dflash_draft != "dmtp"
-        and (
-            dflash_draft == "dflash"
-            or draft_kv_cache_dtype in (None, "fp4_e4m3_block16")
-        )
+        and draft_kv_cache_dtype in (None, "fp4_e4m3_block16")
     ):
         kv_cache_dtype = overrides["kv_cache_dtype"] = "fp4_e4m3_block16"
         logger.info("Use fp4_e4m3_block16 KV cache by default for Qwen4 on Blackwell")
@@ -153,22 +144,10 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         if fp4_kv_unsupported_features:
             raise ValueError(
                 "--kv-cache-dtype fp4_e4m3_block16 does not support prefill context "
-                "parallelism, --enable-megakernel, PD disaggregation or host "
+                "parallelism, --enable-nvidia-megakernel, PD disaggregation or host "
                 "KV tiers yet"
             )
-    if dflash_draft == "dmtp" and kv_cache_dtype == "fp4_e4m3_block16":
-        raise ValueError(
-            "--kv-cache-dtype fp4_e4m3_block16 does not support DMTP drafts yet"
-        )
-    if dflash_draft == "dflash":
-        if draft_kv_cache_dtype == "fp4_e4m3_block16":
-            raise ValueError(
-                "DFLASH drafts do not support --speculative-draft-kv-cache-dtype "
-                "fp4_e4m3_block16 yet"
-            )
-        if kv_cache_dtype == "fp4_e4m3_block16" and draft_kv_cache_dtype is None:
-            overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-    elif "fp4_e4m3_block16" in (
+    if "fp4_e4m3_block16" in (
         kv_cache_dtype,
         draft_kv_cache_dtype,
     ) and draft_kv_cache_dtype not in (None, kv_cache_dtype):
@@ -181,16 +160,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         # Compressed slot = full_slot // ratio; all backends need page-aligned pages.
         # mamba_radix_cache_strategy resolves later, so do not gate on it.
         overrides["page_size"] = 64
-        if get_platform().is_npu:
-            from sglang.srt.hardware_backend.npu.attention.qsa_config import (
-                supports_npu_qsa_block_path,
-            )
-
-            if supports_npu_qsa_block_path(profile):
-                overrides["page_size"] = 128
         logger.info(
-            "Setting page size to %d for compressed QSA "
-            "(full//ratio compressed addressing).",
-            overrides["page_size"],
+            "Setting page size to 64 for compressed QSA "
+            "(full//ratio compressed addressing)."
         )
     return overrides

@@ -20,6 +20,7 @@ from typing import Callable, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.contracts import FfnInputFusion
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
@@ -34,10 +35,9 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.moe import post_experts_reduction_group
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import get_bool_env_var
-from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils import get_bool_env_var, is_hip
 
-_use_aiter = use_aiter()
+_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 logger = logging.getLogger(__name__)
 
 

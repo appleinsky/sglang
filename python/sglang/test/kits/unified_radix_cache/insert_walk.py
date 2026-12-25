@@ -1,8 +1,8 @@
 from array import array
 from types import SimpleNamespace
 
-from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -239,7 +239,8 @@ class StreamingSessionLockLifecycleFixtures:
         return SimpleNamespace(
             session_id=session_id,
             streaming=True,
-            history_namespace=None,
+            finish_req=lambda req: None,
+            abort_req=lambda: None,
         )
 
     def _turn(self, tokens, session):

@@ -2,7 +2,7 @@
 # Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 # Adapted from the Transformers Qwen3.5 text model (Apache-2.0).
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
@@ -14,19 +14,13 @@ from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.loader.weight_utils import load_stacked_weight
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLTextMLP
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_rope import (
     apply_qwen_vl_text_rope,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.models.qwen2 import Qwen2MLP
-
-# checkpoint projection -> srt's fused gate/up parameter
-_MLP_STACKED_PARAMS = (
-    (".gate_up_proj.", ".gate_proj.", 0),
-    (".gate_up_proj.", ".up_proj.", 1),
-)
 
 
 def _chunk_gated_delta_rule(
@@ -236,9 +230,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             self.self_attn = Qwen3_5Attention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
-        self.mlp = Qwen2MLP(
-            config.hidden_size, config.intermediate_size, config.hidden_act
-        )
+        self.mlp = Qwen3VLTextMLP(config)
         self.input_layernorm = Qwen3_5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
@@ -258,10 +250,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                 hidden_states, position_ids, rotary_emb, attention_mask
             )
         hidden_states = residual + hidden_states
-        mlp_input = self.post_attention_layernorm(hidden_states)
-        # srt's MLP takes one row per token
-        mlp_output = self.mlp(mlp_input.reshape(-1, mlp_input.shape[-1]))
-        return hidden_states + mlp_output.view_as(mlp_input)
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
 
 class Qwen3_5TextModel(nn.Module):
@@ -288,20 +277,10 @@ class Qwen3_5TextModel(nn.Module):
         )
 
 
-# A full Qwen3_5ForConditionalGeneration checkpoint nests the text model under
-# "model." and also carries the vision tower, the MTP head and lm_head.
-_NON_TEXT_PREFIXES = ("visual.", "mtp.", "lm_head.")
-
-
-def _text_weight_name(name: str) -> str:
-    return name.removeprefix("model.")
-
-
 class Qwen3_5Model(TextEncoder):
     """Qwen3.5 text-only prefill for diffusion conditioning."""
 
     layer_names = ["language_model.layers"]
-    weight_updates_use_load_weights = True
     host_resident_table_names = ["language_model.embed_tokens"]
 
     _supported_attention_backends = {
@@ -319,33 +298,17 @@ class Qwen3_5Model(TextEncoder):
 
     @staticmethod
     def should_materialize_checkpoint_weight(name: str) -> bool:
-        return not _text_weight_name(name).startswith(_NON_TEXT_PREFIXES)
+        return not name.startswith("visual.")
 
-    def load_weights(
-        self,
-        weights: Iterable[tuple[str, torch.Tensor]],
-        params: Mapping | None = None,
-    ) -> set[str]:
-        """Load checkpoint tensors; a live weight update passes the parameters
-        to write as ``params``."""
-        if params is None:
-            params = dict(self.named_parameters())
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        params = dict(self.named_parameters())
         loaded = set()
-        # a fused gate/up counts as loaded once both of its halves have
-        halves: dict[str, set[int]] = {}
         for name, weight in weights:
             if not self.should_materialize_checkpoint_weight(name):
                 continue
-            name = _text_weight_name(name)
-            target = load_stacked_weight(name, weight, params, _MLP_STACKED_PARAMS)
-            if target is None:
+            if name not in params:
                 raise KeyError(name)
-            half = next((i for _, part, i in _MLP_STACKED_PARAMS if part in name), None)
-            if half is not None:
-                halves.setdefault(target, set()).add(half)
-                if len(halves[target]) < len(_MLP_STACKED_PARAMS):
-                    continue
-            loaded.add(target)
+            loaded.add(load_stacked_weight(name, weight, params, ()))
         return loaded
 
     @torch.no_grad()

@@ -36,7 +36,14 @@ __all__ = [
 
 
 def support_triton(backend: str) -> bool:
-    return current_platform.capabilities.supports_triton and backend not in [
+    if not current_platform.capabilities.supports_triton:
+        return False
+    if current_platform.device_type == "npu":
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
+
+        if is_npu_arch10():
+            return False
+    return backend not in [
         "torch_native",
         "intel_amx",
     ]
@@ -46,10 +53,7 @@ def next_power_of_2(n: int):
     return 1 << (n - 1).bit_length() if n > 0 else 1
 
 
-if hasattr(triton, "constexpr_function"):
-    setattr(triton, "next_power_of_2", triton.constexpr_function(next_power_of_2))
-else:
-    setattr(triton, "next_power_of_2", next_power_of_2)
+setattr(triton, "next_power_of_2", next_power_of_2)
 
 
 class CachedKernel:

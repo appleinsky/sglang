@@ -8,11 +8,6 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.gemm import (
-    low_latency_mxfp8_linear,
-    low_latency_mxfp8_supported,
-)
-from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -39,6 +34,11 @@ class MarkovGreedyStep:
     NPU uses a native projection followed by dtype-rounded add and argmax,
     matching the torch reference's rounding.
     """
+
+    @classmethod
+    def prefers_over_sample(cls, batch_size: int) -> bool:
+        """Whether the fused greedy kernel beats MarkovSampleStep at ``batch_size``."""
+        return batch_size == 1 or _is_npu
 
     @classmethod
     def execute(
@@ -77,6 +77,21 @@ class MarkovGreedyStep:
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
         if _is_npu:
+            from sglang.srt.platforms import current_platform
+
+            mxfp8_bias = current_platform.maybe_project_mxfp8_draft_linear(
+                prev_embeds, weight=w2_weight
+            )
+            if mxfp8_bias is not None:
+                try:
+                    from sgl_kernel_npu.operators.sample import (
+                        markov_greedy_add_argmax_triton,
+                    )
+                except ImportError:
+                    return torch.argmax(base_logits + mxfp8_bias, dim=-1)
+                return markov_greedy_add_argmax_triton(
+                    base_logits=base_logits, bias=mxfp8_bias
+                )
             from sgl_kernel_npu.operators.sample import (
                 markov_greedy_step_triton as npu_markov_greedy_step_triton,
             )
@@ -213,21 +228,15 @@ class CommitKvProj:
     def execute(
         cls,
         *,
-        main_x: torch.Tensor | Mxfp8SwizzledInput,
+        main_x: torch.Tensor,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
-        use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
-        if (
-            isinstance(main_x, Mxfp8SwizzledInput)
-            or main_x.is_cuda
-            and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
-        ):
+        if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
             return cls.triton(
                 main_x=main_x,
                 wkv_linears=wkv_linears,
                 allow_strided_output=allow_strided_output,
-                use_low_latency=use_low_latency,
             )
         return cls.torch(main_x=main_x, wkv_linears=wkv_linears)
 
@@ -244,16 +253,14 @@ class CommitKvProj:
     def triton(
         cls,
         *,
-        main_x: torch.Tensor | Mxfp8SwizzledInput,
+        main_x: torch.Tensor,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
-        use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
         return commit_kv_proj_fused(
             main_x=main_x,
             wkv_linears=wkv_linears,
             allow_strided_output=allow_strided_output,
-            use_low_latency=use_low_latency,
         )
 
 
@@ -265,60 +272,14 @@ def commit_kv_proj(
     return [linear(main_x)[0] for linear in wkv_linears]
 
 
-def can_fuse_commit_kv_norm_mxfp8(
-    *,
-    projected: torch.Tensor,
-    wkv_linears: list[torch.nn.Module],
-) -> bool:
-    """Whether ``commit_kv_proj_fused`` will consume a pre-quantized MXFP8 input
-    through ``low_latency_mxfp8_linear`` (so RMSNorm + MXFP8 quant can be fused)."""
-    if (
-        not projected.is_cuda
-        or projected.dtype != torch.bfloat16
-        or not projected.is_contiguous()
-        or not 0 < projected.shape[0] <= 8
-        or projected.shape[1] % 128 != 0
-        or not _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
-    ):
-        return False
-    stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
-    if (
-        stacked.mxfp8_scale is None
-        or stacked.weight.dtype != torch.float8_e4m3fn
-        or stacked.weight.dim() != 2
-        or not stacked.weight.is_contiguous()
-        or stacked.weight.shape[1] != projected.shape[1]
-    ):
-        return False
-    quant_method = wkv_linears[0].quant_method
-    if not quant_method.mxfp8_dense_backend.is_flashinfer_cutedsl():
-        return False
-    return low_latency_mxfp8_supported()
-
-
 def commit_kv_proj_fused(
     *,
-    main_x: torch.Tensor | Mxfp8SwizzledInput,
+    main_x: torch.Tensor,
     wkv_linears: list[torch.nn.Module],
     allow_strided_output: bool = False,
-    use_low_latency: bool = False,
 ) -> list[torch.Tensor]:
     num_stages = len(wkv_linears)
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
-
-    kv_all = None
-    if use_low_latency and stacked.mxfp8_scale is not None:
-        backend = wkv_linears[0].quant_method.mxfp8_dense_backend
-        if backend.is_flashinfer_cutedsl():
-            kv_all = low_latency_mxfp8_linear(
-                main_x, stacked.weight, stacked.mxfp8_scale
-            )
-    if kv_all is not None:
-        return _split_commit_kv(kv_all, num_stages, allow_strided_output)
-    if isinstance(main_x, Mxfp8SwizzledInput):
-        raise ValueError(
-            "Prequantized commit KV input requires a low-latency MXFP8 GEMM"
-        )
 
     if stacked.mxfp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
@@ -355,12 +316,6 @@ def commit_kv_proj_fused(
     else:
         kv_all = torch.nn.functional.linear(main_x, stacked.weight)
 
-    return _split_commit_kv(kv_all, num_stages, allow_strided_output)
-
-
-def _split_commit_kv(
-    kv_all: torch.Tensor, num_stages: int, allow_strided_output: bool
-) -> list[torch.Tensor]:
     head_dim = kv_all.shape[-1] // num_stages
     slices = list(kv_all.split(head_dim, dim=-1))
     return slices if allow_strided_output else [kv.contiguous() for kv in slices]

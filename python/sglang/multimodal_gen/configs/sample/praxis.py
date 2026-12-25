@@ -15,7 +15,6 @@ class PraxisSamplingParams(ActionSamplingParams):
     checkpoint when left unset.
     """
 
-    supports_action_sessions = True
     num_inference_steps: int | None = None
     guidance_scale: float | None = None
     guidance_scale_action: float | None = None

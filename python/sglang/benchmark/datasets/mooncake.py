@@ -4,7 +4,7 @@ import os
 import time
 from argparse import Namespace
 from dataclasses import dataclass
-from typing import AsyncGenerator, Dict, Iterator, List
+from typing import AsyncGenerator, Dict, List
 
 from transformers import PreTrainedTokenizerBase
 
@@ -77,53 +77,47 @@ async def get_mooncake_request_over_time(
 
         # Once the session starts, generate all rounds for it as a burst
         # This simulates a user engaging in a multi-turn conversation
-        for row in mooncake_session_rows(record, tokenizer, num_rounds):
-            yield row
 
+        # Base user query constructed from hash_ids
+        user_query_base = ""
+        hash_ids = record.get("hash_ids", [])
+        for hash_id in hash_ids:
+            user_query_base += f"{hash_id}" + " ".join(
+                ["hi"] * 128
+            )  # Shorter for multi-round
+        user_query_base += "Tell me a story based on this context."
 
-def mooncake_session_rows(
-    record: Dict, tokenizer: PreTrainedTokenizerBase, num_rounds: int
-) -> Iterator[DatasetRow]:
-    """The requests of one trace session's rounds, each prompt carrying the
-    conversation so far."""
-    # Base user query constructed from hash_ids
-    user_query_base = ""
-    hash_ids = record.get("hash_ids", [])
-    for hash_id in hash_ids:
-        user_query_base += f"{hash_id}" + " ".join(["hi"] * 128)
-    user_query_base += "Tell me a story based on this context."
+        output_len_per_round = record.get("output_length", 256)
+        chat_history = []
 
-    output_len_per_round = record.get("output_length", 256)
-    chat_history = []
-
-    for i in range(num_rounds):
-        # Add user query for the current round
-        chat_history.append(
-            {"role": "user", "content": f"Round {i + 1}: {user_query_base}"}
-        )
-
-        # Form the full prompt from history
-        try:
-            full_prompt_text = tokenizer.apply_chat_template(
-                chat_history,
-                tokenize=False,
-                add_generation_prompt=True,
-                return_dict=False,
-            )
-        except Exception:
-            full_prompt_text = "\n".join(
-                [f"{msg['role']}: {msg['content']}" for msg in chat_history]
+        for i in range(num_rounds):
+            # Add user query for the current round
+            chat_history.append(
+                {"role": "user", "content": f"Round {i + 1}: {user_query_base}"}
             )
 
-        prompt_len = len(tokenizer.encode(full_prompt_text))
+            # Form the full prompt from history
+            try:
+                full_prompt_text = tokenizer.apply_chat_template(
+                    chat_history,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    return_dict=False,
+                )
+            except Exception:
+                full_prompt_text = "\n".join(
+                    [f"{msg['role']}: {msg['content']}" for msg in chat_history]
+                )
 
-        yield DatasetRow(
-            prompt=full_prompt_text,
-            prompt_len=prompt_len,
-            output_len=output_len_per_round,
-        )
+            prompt_len = len(tokenizer.encode(full_prompt_text))
 
-        # Add a placeholder assistant response for the next round's context
-        # We use a placeholder because we don't know the real response
-        placeholder_response = " ".join(["story"] * output_len_per_round)
-        chat_history.append({"role": "assistant", "content": placeholder_response})
+            yield DatasetRow(
+                prompt=full_prompt_text,
+                prompt_len=prompt_len,
+                output_len=output_len_per_round,
+            )
+
+            # Add a placeholder assistant response for the next round's context
+            # We use a placeholder because we don't know the real response
+            placeholder_response = " ".join(["story"] * output_len_per_round)
+            chat_history.append({"role": "assistant", "content": placeholder_response})

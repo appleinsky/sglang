@@ -53,17 +53,14 @@ class MpsPlatform(Platform):
     @classmethod
     @lru_cache(maxsize=1)
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        limit = torch.mps.recommended_max_memory()
-        if limit <= 0:
-            raise RuntimeError("Metal reported a non-positive working-set limit")
-        return limit
+
+        return psutil.virtual_memory().total
 
     @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
-        # Driver allocation includes resident cached MPS buffers.
-        return float(torch.mps.driver_allocated_memory())
+        return 0.0
 
     @classmethod
     def get_available_gpu_memory(
@@ -77,10 +74,8 @@ class MpsPlatform(Platform):
         if empty_cache:
             torch.mps.empty_cache()
 
-        headroom = (
-            torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
-        )
-        free_memory = min(psutil.virtual_memory().available, max(headroom, 0))
+        # For MPS, available memory is essentially the system available memory
+        free_memory = psutil.virtual_memory().available
 
         if distributed:
             import torch.distributed as dist

@@ -126,12 +126,10 @@ def inkling_attn_prologue_verify(
     sfv: torch.Tensor | None = None,
     page_size: int = 128,
     log_scaling_tau: torch.Tensor | None = None,
-    inter_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Returns fresh contiguous (q_normed, k_normed, v_conv) [T, dq/dkv];
     KV rows are also scattered into k_buf/v_buf at ``loc`` (the attention call
-    should pass save_kv_cache=False). ``inter_rows``: the k_inter/v_inter row
-    (int32 [B]) of each sequence's windows, its batch position when None."""
+    should pass save_kv_cache=False)."""
     q_out, k_out, v_out, sfq_u8, sfk_u8, sfv_u8 = _prologue_buffers(
         qkvr=qkvr,
         k_buf=k_buf,
@@ -183,11 +181,6 @@ def inkling_attn_prologue_verify(
             log_scaling_tau.reshape(-1).float()
             if log_scaling_tau is not None
             else empty_sentinel(qkvr.device, torch.float32)
-        ),
-        (
-            inter_rows.to(torch.int32)
-            if inter_rows is not None
-            else empty_sentinel(qkvr.device, torch.int32)
         ),
     )
     q_scale = sfq_u8.view(torch.float8_e8m0fnu) if mxfp8_quant else None

@@ -3,14 +3,13 @@ its best blocks, a consumer takes its top-k among them."""
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
-    TopKOp,
+    amax_topk_blocks,
     candidate_block_mask,
     candidate_row_lens,
     candidate_topk,
@@ -19,10 +18,9 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     topk_among_blocks,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
-from sglang.kernels.ops.attention.dsv4.fp4_indexer import VerifyWorkspace
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_platform
 
 from .scoring import (
     DeepGEMMPrefillData,
@@ -33,6 +31,8 @@ from .scoring import (
     prefill_requests,
     score_tiles,
     select_decode,
+    select_prefill_block_ids,
+    topk_ragged,
     write_decode,
     write_prefill,
 )
@@ -40,14 +40,11 @@ from .types import (
     CandidateMetadata,
     DecodeInputs,
     PrefillInputs,
-    RowShard,
     get_tail_row_indices,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-
-    from .selector import TopKSelector
 
 # A compact DeepGEMM call packs one contiguous K range per query. Bound the
 # repeated K, including requests in the batch with disjoint candidate sets.
@@ -63,8 +60,6 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     rows_per_request: Optional[List[int]] = None
     # Hopper decode materializes this once at the source and reuses it in consumers.
     decode_mask: Optional[torch.Tensor] = None
-    verify_workspace: Optional[VerifyWorkspace] = None
-    row_shard: Optional[RowShard] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -74,39 +69,6 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
             device=self.blocks.device,
         )
         return BlockIds(blocks=self.blocks[rows], rows_per_request=rows_per_request)
-
-
-def _verify_row_shard(
-    inputs: DecodeInputs, selector: TopKSelector
-) -> Optional[RowShard]:
-    # Sharing the selection requires replicated queries. Overlapped
-    # Engram projections can diverge across TP ranks on SM120.
-    if not (
-        inputs.is_verify
-        and envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
-        and get_platform().is_sm120
-        and inputs.compress_ratio == 1
-        and selector.backend.is_sgl_kernel()
-        and envs.SGLANG_TOPK_V2_MODE.get() == 2
-        and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
-        and not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
-    ):
-        return None
-    parallel = get_parallel()
-    world = parallel.attn_tp_size
-    if world == 1 or world != parallel.tp_size:
-        return None
-    shard = RowShard(
-        group=parallel.attn_tp_group,
-        rank=parallel.attn_tp_rank,
-        world=world,
-        row_align=1,
-    )
-    # Check the last rank on all peers before committing to the collective.
-    rows = inputs.req_rows.numel()
-    if rows <= (world - 1) * shard.rows_per_rank(rows):
-        return None
-    return shard
 
 
 class DenseBlocksBackend:
@@ -119,7 +81,6 @@ class DenseBlocksBackend:
         candidate_block_size: int,
         use_deep_gemm_publish: bool,
         use_deep_gemm_consume: bool,
-        selector: TopKSelector,
         use_sm90_deep_gemm_consume: bool = False,
     ) -> None:
         self.token_to_kv_pool = token_to_kv_pool
@@ -129,7 +90,6 @@ class DenseBlocksBackend:
         self.use_deep_gemm_publish = use_deep_gemm_publish
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
-        self.selector = selector
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -167,33 +127,28 @@ class DenseBlocksBackend:
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            compute_topk_plan=self.selector.needs_topk_plan,
-            row_shard=_verify_row_shard(inputs, self.selector),
         )
         if d is None:
             return None
         if isinstance(d, PagedDecodeScores):
             assert self.block_size == 8
-            blocks = self.selector.amax_blocks(
+            blocks = amax_topk_blocks(
                 d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
             )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
             published = BlockIds(
                 blocks=blocks,
                 decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
-                verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
-                row_shard=d.row_shard,
             )
         else:
-            blocks = select_candidate_block_ids(
-                d.scores,
-                d.lens[:, None],
-                topk_blocks=self.topk_blocks,
-                block_size=self.block_size,
-                topk_op=self.selector.dense,
+            published = BlockIds(
+                blocks=select_candidate_block_ids(
+                    d.scores,
+                    d.lens[:, None],
+                    topk_blocks=self.topk_blocks,
+                    block_size=self.block_size,
+                )
             )
-            published = BlockIds(blocks=self.selector.order_candidates(blocks))
-        select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
+        select_decode(inputs, d, inputs.indexer.index_topk)
         return published
 
     def consume_decode(
@@ -206,25 +161,17 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
-            workspace=published.verify_workspace if published is not None else None,
-            row_shard=published.row_shard if published is not None else None,
-            compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
             return
         assert published is not None and published.blocks.shape[0] == d.bs
         if isinstance(d, PagedDecodeScores):
             assert published.decode_mask is not None
-            select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
+            select_decode(inputs, d, inputs.indexer.index_topk)
             return
         k = min(inputs.indexer.index_topk, d.lmax)
         idx = topk_among_blocks(
-            d.scores,
-            d.lens,
-            published.blocks,
-            k,
-            block_size=self.block_size,
-            topk_op=self.selector.dense,
+            d.scores, d.lens, published.blocks, k, block_size=self.block_size
         )
         write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
 
@@ -243,7 +190,6 @@ class DenseBlocksBackend:
             topk=inputs.indexer.index_topk,
             topk_blocks=self.topk_blocks,
             block_size=self.block_size,
-            selector=self.selector,
             fast_block_topk=self.use_sm90_deep_gemm_consume,
         )
         data.write_selection(selected, inputs)
@@ -267,7 +213,6 @@ class DenseBlocksBackend:
             topk=inputs.indexer.index_topk,
             blocks=published.blocks,
             block_size=self.block_size,
-            topk_op=self.selector.dense,
         )
         data.write_selection(selected, inputs)
 
@@ -306,7 +251,6 @@ class DenseBlocksBackend:
                     lens[tile],
                     data.request_starts[tile],
                     selected[tile],
-                    selector=self.selector,
                 )
             data.write_selection(selected, inputs)
             return
@@ -316,12 +260,7 @@ class DenseBlocksBackend:
         )
         if max(data.lens_per_request, default=0) <= blocks.shape[1] * self.block_size:
             # The source selected every visible block. Reuse full top-k directly.
-            dense_prefill_topk(
-                data,
-                kv,
-                out=inputs.out_raw_indices[: data.num_rows],
-                selector=self.selector,
-            )
+            dense_prefill_topk(data, kv, out=inputs.out_raw_indices[: data.num_rows])
             data.write_page_indices(inputs)
             return
         selected = data.empty_selection(inputs.indexer.index_topk)
@@ -336,7 +275,6 @@ class DenseBlocksBackend:
                 lens,
                 data.request_starts[tile],
                 selected[tile],
-                selector=self.selector,
             )
         data.write_selection(selected, inputs)
 
@@ -344,13 +282,11 @@ class DenseBlocksBackend:
 
     def _torch_publish_prefill(self, inputs: PrefillInputs):
         picked = []  # (query rows, their block ids) per scored chunk
-        # The Triton kernel selects on its own, so FlashInfer keeps the torch path.
         select_blocks = (
             select_candidate_block_ids_triton
-            if self.selector.backend.is_sgl_kernel()
-            and envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
+            if envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
             and get_platform().is_sm90
-            else partial(select_candidate_block_ids, topk_op=self.selector.dense)
+            else select_candidate_block_ids
         )
         for request, chunks in prefill_requests(
             inputs=inputs,
@@ -368,7 +304,7 @@ class DenseBlocksBackend:
                         ),
                     )
                 )
-                _, idx = self.selector.dense(chunk.scores, request.k)
+                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
                 write_prefill(inputs, request, chunk, idx)
         width = max((ids.shape[1] for _, ids in picked), default=0)
         blocks = torch.full(
@@ -379,10 +315,7 @@ class DenseBlocksBackend:
         )
         for rows, ids in picked:
             blocks[rows, : ids.shape[1]] = ids
-        return BlockIds(
-            blocks=self.selector.order_candidates(blocks),
-            rows_per_request=inputs.rows_per_request,
-        )
+        return BlockIds(blocks=blocks, rows_per_request=inputs.rows_per_request)
 
     def _torch_consume_prefill(
         self,
@@ -405,7 +338,6 @@ class DenseBlocksBackend:
                         published.blocks[chunk.tok],
                         request.k,
                         self.block_size,
-                        topk_op=self.selector.dense,
                     )
                 else:
                     idx = topk_among_blocks(
@@ -414,7 +346,6 @@ class DenseBlocksBackend:
                         published.blocks[chunk.tok],
                         request.k,
                         block_size=self.block_size,
-                        topk_op=self.selector.dense,
                     )
                 write_prefill(
                     inputs, request, chunk, idx.masked_fill(idx < 0, request.lc)
@@ -428,7 +359,6 @@ def _publish_prefill_blocks(
     topk: int,
     topk_blocks: int,
     block_size: int,
-    selector: TopKSelector,
     fast_block_topk: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     selected = data.empty_selection(topk)
@@ -436,22 +366,13 @@ def _publish_prefill_blocks(
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
-    use_fast_blocks = bool(
-        fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width
-    )
-    zero_offsets = (
-        selector.zero_offsets(data.compress_lens) if use_fast_blocks else None
-    )
+    zero_offsets = torch.zeros_like(data.compress_lens) if fast_block_topk else None
     for tile, logits in score_tiles(data, kv):
-        if use_fast_blocks:
+        if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
             lens = data.compress_lens[tile]
             nblocks, _ = candidate_row_lens(lens, width)
-            selector.amax_blocks_ragged(
-                logits,
-                lens,
-                nblocks,
-                out=blocks[tile],
-                offsets=None if zero_offsets is None else zero_offsets[tile],
+            select_prefill_block_ids(
+                logits, lens, nblocks, blocks[tile], offsets=zero_offsets[tile]
             )
         else:
             _publish_tile_blocks(
@@ -461,9 +382,8 @@ def _publish_prefill_blocks(
                 blocks=blocks[tile],
                 topk_blocks=topk_blocks,
                 block_size=block_size,
-                topk_op=selector.dense,
             )
-        selector.ragged(
+        topk_ragged(
             logits,
             data.compress_lens[tile],
             out=selected[tile],
@@ -471,13 +391,10 @@ def _publish_prefill_blocks(
         )
         # Free this tile's logits before the generator scores the next one.
         del logits
-    if use_fast_blocks:
+    if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
         padding = torch.iinfo(torch.int32).max
         blocks = blocks.masked_fill_(blocks < 0, padding).sort(dim=-1).values
         blocks.masked_fill_(blocks == padding, -1)
-    else:
-        # Ascending above is already the order FlashInfer's consumers need.
-        blocks = selector.order_candidates(blocks)
     return selected, blocks
 
 
@@ -497,10 +414,8 @@ def _select_candidate_positions(
     lens: torch.Tensor,
     starts: torch.Tensor,
     out: torch.Tensor,
-    *,
-    selector: TopKSelector,
 ) -> None:
-    selector.ragged(logits, lens, out=out)
+    topk_ragged(logits, lens, out=out, offsets=torch.zeros_like(lens))
     columns = positions.gather(1, out.clamp_min(0).long()) + starts[:, None]
     out.copy_(columns.masked_fill(out < 0, -1))
 
@@ -513,7 +428,6 @@ def _publish_tile_blocks(
     blocks: torch.Tensor,
     topk_blocks: int,
     block_size: int,
-    topk_op: TopKOp,
 ) -> None:
     lens = data.compress_lens[tile]
     for rows, lc in _requests_in_tile(data, tile):
@@ -527,7 +441,6 @@ def _publish_tile_blocks(
             compress_lens=lens[rows, None],
             topk_blocks=topk_blocks,
             block_size=block_size,
-            topk_op=topk_op,
         )
         blocks[rows, : ids.shape[1]] = ids
 
@@ -539,7 +452,6 @@ def _consume_prefill_blocks(
     topk: int,
     blocks: torch.Tensor,
     block_size: int,
-    topk_op: TopKOp,
 ) -> torch.Tensor:
     selected = data.empty_selection(topk)
     # the block-aligned slices of `_consume_tile_blocks` stay within the logits width
@@ -552,7 +464,6 @@ def _consume_prefill_blocks(
             blocks=blocks[tile],
             block_size=block_size,
             out=selected[tile],
-            topk_op=topk_op,
         )
         # Free this tile's logits before the generator scores the next one.
         del logits
@@ -567,7 +478,6 @@ def _consume_tile_blocks(
     blocks: torch.Tensor,
     block_size: int,
     out: torch.Tensor,
-    topk_op: TopKOp,
 ) -> None:
     lens = data.compress_lens[tile]
     starts = data.request_starts[tile]
@@ -580,7 +490,6 @@ def _consume_tile_blocks(
             blocks[rows],
             out.shape[1],
             block_size=block_size,
-            topk_op=topk_op,
         )
         out[rows] = torch.where(positions >= 0, positions + starts[rows, None], -1).to(
             torch.int32
