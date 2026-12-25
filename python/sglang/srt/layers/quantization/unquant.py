@@ -1398,9 +1398,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # allocate backing expert weights in Pinned Host DDR so model load never
         # OOMs and hot experts reside in a per-layer HBM Dual-EMA/TinyLFU cache.
         npu_hbm_slots = 0
+        npu_pin_host = False
         if _is_npu and params_dtype in (torch.float16, torch.bfloat16):
             from sglang.srt.hardware_backend.npu.npu_expert_cache import (
                 get_npu_expert_cache_slots,
+                should_pin_npu_expert_weights,
             )
 
             npu_hbm_slots = get_npu_expert_cache_slots(
@@ -1409,6 +1411,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 inter_size=intermediate_size_per_partition,
                 dtype_bytes=2,
             )
+            if npu_hbm_slots > 0:
+                npu_pin_host = should_pin_npu_expert_weights()
         layer._npu_expert_cache_slots = npu_hbm_slots
         layer._arch10_hbm_slots = npu_hbm_slots
 
@@ -1421,7 +1425,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                     w13_weight_k,
                     dtype=params_dtype,
                     device="cpu",
-                    pin_memory=True,
+                    pin_memory=npu_pin_host,
                 )
             except Exception:
                 w13_weight_data = torch.empty(
@@ -1464,7 +1468,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                     w2_weight_k,
                     dtype=params_dtype,
                     device="cpu",
-                    pin_memory=True,
+                    pin_memory=npu_pin_host,
                 )
             except Exception:
                 w2_weight_data = torch.empty(
