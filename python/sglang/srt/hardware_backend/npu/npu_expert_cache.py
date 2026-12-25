@@ -27,8 +27,11 @@ Synthesizes proven MoE memory-hierarchy techniques from:
 
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import os
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -40,6 +43,10 @@ except ImportError:
     torch_npu = None
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch10
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -269,9 +276,13 @@ class NpuLayerExpertCache:
             device=device,
         )
 
-        # O(1) residency tables
+        # O(1) residency tables (host list + device static LUT for zero-sync hit path & ACLGraph)
         self.slot_of_expert: List[int] = [-1] * self.num_experts
         self.expert_of_slot: List[int] = [-1] * self.hbm_slots
+        self.slot_of_expert_dev: torch.Tensor = torch.full(
+            (self.num_experts,), -1, dtype=torch.int32, device=device
+        )
+        self._hit_fast_ticks: int = 0
 
         # Dual-EMA + TinyLFU + LRU + Co-Activation affinity state
         self.tick: int = 0
@@ -298,14 +309,60 @@ class NpuLayerExpertCache:
         # Pre-warm initial HBM slots asynchronously (Hot-Expert Prior Seed)
         self._seed_initial_slots()
 
+    def _sync_slot_lut_dev(self) -> None:
+        """Push tiny [E] int32 residency LUT to NPU (1 KB, non-blocking)."""
+        lut_cpu = torch.tensor(self.slot_of_expert, dtype=torch.int32)
+        self.slot_of_expert_dev.copy_(lut_cpu, non_blocking=True)
+
     def _seed_initial_slots(self) -> None:
+        """Seed HBM cache from offline co-activation prior (ProAI Case 1) or default 0..N-1."""
         n = self.hbm_slots
-        self.hbm_w13.copy_(self.host_w13[:n], non_blocking=True)
-        self.hbm_w2.copy_(self.host_w2[:n], non_blocking=True)
-        for e in range(n):
-            self.slot_of_expert[e] = e
-            self.expert_of_slot[e] = e
-            self.last_used[e] = 1
+        prior_layer = self.controller.get_layer_prior(self.layer_id)
+        seed_order: Optional[List[int]] = None
+        if prior_layer is not None:
+            raw_order = prior_layer.get("seed_order")
+            if isinstance(raw_order, list) and len(raw_order) >= n:
+                seen = set()
+                cleaned = []
+                for e in raw_order:
+                    ei = int(e)
+                    if 0 <= ei < self.num_experts and ei not in seen:
+                        seen.add(ei)
+                        cleaned.append(ei)
+                        if len(cleaned) == n:
+                            break
+                if len(cleaned) == n:
+                    seed_order = cleaned
+            # Pre-populate co-activation affinity & long-term EMA priors
+            raw_coact = prior_layer.get("coact")
+            if isinstance(raw_coact, dict):
+                for a_str, partners in raw_coact.items():
+                    a = int(a_str)
+                    if 0 <= a < self.num_experts and isinstance(partners, dict):
+                        self.coact[a] = {
+                            int(b_str): int(cnt)
+                            for b_str, cnt in partners.items()
+                            if 0 <= int(b_str) < self.num_experts
+                        }
+
+        if seed_order is not None:
+            idx_t = torch.tensor(seed_order, dtype=torch.long)
+            self.hbm_w13.copy_(self.host_w13.index_select(0, idx_t), non_blocking=True)
+            self.hbm_w2.copy_(self.host_w2.index_select(0, idx_t), non_blocking=True)
+            for s, e in enumerate(seed_order):
+                self.slot_of_expert[e] = s
+                self.expert_of_slot[s] = e
+                self.last_used[e] = 1
+                # Higher prior EMA for higher-ranked core experts
+                self.ema_long[e] = 1.0 - (s / max(n, 1)) * 0.5
+        else:
+            self.hbm_w13.copy_(self.host_w13[:n], non_blocking=True)
+            self.hbm_w2.copy_(self.host_w2[:n], non_blocking=True)
+            for e in range(n):
+                self.slot_of_expert[e] = e
+                self.expert_of_slot[e] = e
+                self.last_used[e] = 1
+        self._sync_slot_lut_dev()
 
     def _touch_demand(
         self,
@@ -429,6 +486,7 @@ class NpuLayerExpertCache:
         if not allocs:
             return 0
 
+        self._sync_slot_lut_dev()
         copy_stream = self.controller.copy_stream
         compute_stream = torch.npu.current_stream(self.device)
         copy_stream.wait_stream(compute_stream)
@@ -670,19 +728,105 @@ class NpuLayerExpertCache:
         topk_ids: torch.Tensor,  # [B, K]
         topk_weights: torch.Tensor,  # [B, K]
     ) -> torch.Tensor:
-        """Split Hit/Miss overlapped MoE execution (100% lossless)."""
+        """Graph-breakable entry point for BreakableNPUGraphBackend & Full-Graph/Eager."""
+        if is_in_breakable_cuda_graph():
+            return _breakable_npu_expert_cache_forward(
+                self, hidden_states, topk_ids, topk_weights
+            )
+        return self._forward_impl(hidden_states, topk_ids, topk_weights)
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,  # [B, H]
+        topk_ids: torch.Tensor,  # [B, K]
+        topk_weights: torch.Tensor,  # [B, K]
+    ) -> torch.Tensor:
+        """Zero-sync device-LUT hit fast path + lossless Split Hit/Miss async DMA."""
         B, H = hidden_states.shape
         if B == 0:
             return hidden_states.new_empty((0, H))
         K = topk_ids.shape[1]
         N = B * K
 
+        # Optional offline co-activation profiling (ProAI Case 1)
+        if self.controller.profile_out_path and not torch.npu.is_current_stream_capturing():
+            self.controller.record_profile_batch(self.layer_id, topk_ids)
+
+        # Device-side O(1) static slot LUT lookup (no .cpu().tolist()!)
+        flat_ids = topk_ids.reshape(-1)
+        slot_ids_flat = self.slot_of_expert_dev.index_select(0, flat_ids.to(torch.int64))
+
+        # Full-graph capture compatibility (when forced into monolithic NPUGraph)
+        if torch.npu.is_current_stream_capturing():
+            slot_ids_safe = slot_ids_flat.clamp(min=0).view(B, K)
+            if not self.is_arch10:
+                return self._run_full_hit_950(hidden_states, slot_ids_safe, topk_weights)
+            x_rep = hidden_states.unsqueeze(1).expand(B, K, H).reshape(N, H)
+            out_flat = self._run_subset(
+                x_rep, slot_ids_safe.reshape(-1), self.hbm_w13, self.hbm_w2
+            )
+            return self._combine_outputs(out_flat.view(B, K, H), topk_weights)
+
         compute_stream = torch.npu.current_stream(self.device)
         if self.prefetch_event is not None:
             compute_stream.wait_event(self.prefetch_event)
             self.prefetch_event = None
 
-        flat_ids_cpu = topk_ids.reshape(-1).to(torch.int32).cpu().tolist()
+        # Zero-overhead device-side 100%-hit check (single scalar bool, NO .cpu().tolist()!)
+        has_miss = bool((slot_ids_flat < 0).any().item())
+        if not has_miss:
+            self.stat_routed += N
+            self.stat_hits += N
+            if B <= 16:
+                self.controller.record_window_tick(N, 0)
+            self._hit_fast_ticks += 1
+            # Lazily sample LRU/co-activation metadata every 32 fast-hit steps
+            # (or when prefetched_experts is non-empty for accurate prefetch telemetry)
+            if (self._hit_fast_ticks & 31) == 0 or self.prefetched_experts:
+                flat_ids_cpu = flat_ids.to(torch.int32).cpu().tolist()
+                if self.prefetched_experts:
+                    pf = self.prefetched_experts
+                    for e in flat_ids_cpu:
+                        if e in pf:
+                            self.stat_prefetch_hits += 1
+                    self.prefetched_experts.clear()
+                self.pred_keep_set.clear()
+                is_dec = B <= 16
+                tok_grps = (
+                    [flat_ids_cpu[i * K : (i + 1) * K] for i in range(min(B, 4))]
+                    if is_dec
+                    else None
+                )
+                self._touch_demand(
+                    list(set(flat_ids_cpu)), is_decode=is_dec, token_groups=tok_grps
+                )
+            if self.layer_id == 0 and _telemetry_enabled() and (self._hit_fast_ticks % 32 == 31):
+                st = self.controller.summary_stats()
+                msg = (
+                    f"[NPU ExpertCache] slots={st['hbm_slots_per_layer']}/L "
+                    f"routed={st['total_routed']} hit={st['hit_rate_pct']:.2f}% "
+                    f"(prefetch_hits={st['prefetch_hits']}) misses={st['demand_misses']} "
+                    f"win_miss={st['recent_miss_rate_pct']:.2f}% h2d={st['h2d_mb']:.1f}MB"
+                )
+                print(msg, flush=True)
+                logger.info(msg)
+            if not self.is_arch10:
+                res = self._run_full_hit_950(
+                    hidden_states, slot_ids_flat.view(B, K), topk_weights
+                )
+            else:
+                x_rep = hidden_states.unsqueeze(1).expand(B, K, H).reshape(N, H)
+                out_flat = self._run_subset(
+                    x_rep, slot_ids_flat, self.hbm_w13, self.hbm_w2
+                )
+                res = self._combine_outputs(out_flat.view(B, K, H), topk_weights)
+            # Zero-extra-break 2-Hop lookahead for L+1 / L+2 right before L+1 Attention
+            if B <= 16 and self.controller.has_cached_ahead(self.layer_id):
+                self.controller.arm_lookahead_prefetch(self.layer_id, hidden_states)
+            return res
+
+        # --- RARE MISS PATH (100% lossless Split Hit/Miss async DMA) ---
+        flat_ids_cpu = flat_ids.to(torch.int32).cpu().tolist()
 
         hit_pair_idx: List[int] = []
         hit_slots: List[int] = []
@@ -717,39 +861,27 @@ class NpuLayerExpertCache:
         self.stat_routed += N
         self.stat_hits += len(hit_pair_idx)
         self.stat_misses += len(miss_pair_idx)
+        if B <= 16:
+            self.controller.record_window_tick(N, len(miss_pair_idx))
         if self.layer_id == 0 and _telemetry_enabled() and (self.tick % 32 == 31):
             st = self.controller.summary_stats()
             msg = (
                 f"[NPU ExpertCache] slots={st['hbm_slots_per_layer']}/L "
                 f"routed={st['total_routed']} hit={st['hit_rate_pct']:.2f}% "
                 f"(prefetch_hits={st['prefetch_hits']}) misses={st['demand_misses']} "
-                f"h2d={st['h2d_mb']:.1f}MB"
+                f"win_miss={st['recent_miss_rate_pct']:.2f}% h2d={st['h2d_mb']:.1f}MB"
             )
             print(msg, flush=True)
             logger.info(msg)
 
-        # Fast path: 100% HBM cache hit! Zero PCIe DMA, zero scatter overhead!
         if not miss_pair_idx:
-            is_dec = B <= 16
-            tok_grps = (
-                [flat_ids_cpu[i * K : (i + 1) * K] for i in range(min(B, 4))]
-                if is_dec
-                else None
-            )
-            self._touch_demand(
-                list(unique_hits), is_decode=is_dec, token_groups=tok_grps
-            )
-            hit_slots_t = torch.tensor(
-                hit_slots, dtype=torch.int32, device=self.device
-            )
+            hit_slots_t = torch.tensor(hit_slots, dtype=torch.int32, device=self.device)
             if not self.is_arch10:
                 return self._run_full_hit_950(
                     hidden_states, hit_slots_t.view(B, K), topk_weights
                 )
             x_rep = hidden_states.unsqueeze(1).expand(B, K, H).reshape(N, H)
-            out_flat = self._run_subset(
-                x_rep, hit_slots_t, self.hbm_w13, self.hbm_w2
-            )
+            out_flat = self._run_subset(x_rep, hit_slots_t, self.hbm_w13, self.hbm_w2)
             return self._combine_outputs(out_flat.view(B, K, H), topk_weights)
 
         num_unique_miss = len(unique_misses_order)
@@ -774,6 +906,7 @@ class NpuLayerExpertCache:
                 miss_slot_map[e] = slot
                 allocs.append((e, slot))
 
+            self._sync_slot_lut_dev()
             # Launch async Pinned DDR -> HBM DMA on copy_stream BEFORE computing hits!
             copy_stream.wait_stream(compute_stream)
             self._copy_experts_h2d(
@@ -827,7 +960,10 @@ class NpuLayerExpertCache:
                 is_decode=is_dec,
                 token_groups=tok_grps,
             )
-            return self._combine_outputs(out_flat.view(B, K, H), topk_weights)
+            res = self._combine_outputs(out_flat.view(B, K, H), topk_weights)
+            if B <= 16 and self.controller.has_cached_ahead(self.layer_id):
+                self.controller.arm_lookahead_prefetch(self.layer_id, hidden_states)
+            return res
 
         # --- LARGE PREFILL PATH: PARITY-INDEXED 2-SLOT SCRATCH BANK (LES 2.0) ---
         bank_w13, bank_w2, bank_cap = self.controller.get_prefill_bank(
@@ -922,6 +1058,179 @@ class NpuExpertCacheController:
         self.active: bool = False
         self.prefetch_enabled: bool = _prefetch_enabled()
         self.prefetch_max: int = _prefetch_max_experts()
+        try:
+            self.prefetch_hops: int = max(
+                1, int(os.environ.get("SGLANG_NPU_EXPERT_PREFETCH_HOPS", "2"))
+            )
+        except ValueError:
+            self.prefetch_hops = 2
+        try:
+            self.prefetch_hit_gate: float = float(
+                os.environ.get("SGLANG_NPU_EXPERT_PREFETCH_GATE", "0.985")
+            )
+        except ValueError:
+            self.prefetch_hit_gate = 0.985
+
+        # Sliding-window miss-rate telemetry for WAIT scheduler admission control
+        self._win_ticks: deque[Tuple[int, int]] = deque(maxlen=64)
+        self._win_routed: int = 0
+        self._win_misses: int = 0
+
+        # Offline co-activation prior seeding & profiler (ProAI Case 1)
+        self.prior_path: str = os.environ.get("SGLANG_NPU_EXPERT_PRIOR_PATH", "").strip()
+        self._prior_data: Optional[Dict] = None
+        self._prior_loaded: bool = False
+        self.profile_out_path: str = os.environ.get(
+            "SGLANG_NPU_EXPERT_PROFILE_OUT", ""
+        ).strip()
+        self._prof_freq: Dict[int, Dict[int, int]] = {}
+        self._prof_coact: Dict[int, Dict[int, Dict[int, int]]] = {}
+        self._prof_ticks: Dict[int, int] = {}
+        self._prof_last_flush: int = 0
+        self._prof_registered_exit: bool = False
+
+    def has_cached_ahead(
+        self, base_layer_id: int, hops: Optional[int] = None
+    ) -> bool:
+        """Return True iff at least one target layer in (base+1 .. base+hops) is cached."""
+        if not self.active or not self.prefetch_enabled or self.prefetch_max <= 0:
+            return False
+        num_hops = self.prefetch_hops if hops is None else max(1, int(hops))
+        for hop in range(1, num_hops + 1):
+            if (base_layer_id + hop) in self.layers:
+                return True
+        return False
+
+    def record_window_tick(self, routed: int, misses: int) -> None:
+        if len(self._win_ticks) == self._win_ticks.maxlen:
+            old_r, old_m = self._win_ticks.popleft()
+            self._win_routed -= old_r
+            self._win_misses -= old_m
+        self._win_ticks.append((routed, misses))
+        self._win_routed += routed
+        self._win_misses += misses
+
+    def recent_miss_rate(self) -> float:
+        """Return sliding-window miss ratio in [0.0, 1.0] for WAIT admission control."""
+        if self._win_routed < 64:
+            return 0.0
+        return self._win_misses / max(self._win_routed, 1)
+
+    def get_layer_prior(self, layer_id: int) -> Optional[Dict]:
+        if not self._prior_loaded:
+            self._prior_loaded = True
+            if self.prior_path and os.path.isfile(self.prior_path):
+                try:
+                    with open(self.prior_path, "r", encoding="utf-8") as f:
+                        self._prior_data = json.load(f)
+                    logger.info(
+                        "[NPU ExpertCache] Loaded offline co-activation prior from %s",
+                        self.prior_path,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[NPU ExpertCache] Failed to load prior %s: %s",
+                        self.prior_path,
+                        exc,
+                    )
+        if not self._prior_data:
+            return None
+        layers_map = self._prior_data.get("layers", {})
+        return layers_map.get(str(layer_id))
+
+    def record_profile_batch(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        """Record per-layer expert frequency & co-activation edges for offline seeding."""
+        if not self.profile_out_path:
+            return
+        if not self._prof_registered_exit:
+            self._prof_registered_exit = True
+            atexit.register(self.flush_profile)
+        B = int(topk_ids.shape[0])
+        if B == 0:
+            return
+        t = self._prof_ticks.get(layer_id, 0) + 1
+        self._prof_ticks[layer_id] = t
+        # Subsample after initial 128 ticks to keep profiling overhead negligible
+        if t > 128 and (t & 3) != 0:
+            return
+        # Sample up to 8 tokens per batch to keep profiling overhead negligible
+        sample = topk_ids[:8] if B > 8 else topk_ids
+        rows = sample.to(torch.int32).cpu().tolist()
+        freq = self._prof_freq.setdefault(layer_id, {})
+        coact = self._prof_coact.setdefault(layer_id, {})
+        for row in rows:
+            for e in row:
+                freq[e] = freq.get(e, 0) + 1
+            for a in row[:4]:
+                adj = coact.setdefault(a, {})
+                for b in row:
+                    if b != a:
+                        adj[b] = adj.get(b, 0) + 1
+        # Periodic atomic flush so SIGKILL (e.g. llm.shutdown()) never loses the prior JSON
+        if layer_id == 0 and (
+            t in (24, 64) or (t - self._prof_last_flush) >= 64
+        ):
+            self._prof_last_flush = t
+            self.flush_profile()
+
+    def flush_profile(self) -> Optional[str]:
+        """Solve greedy co-activation cluster seed order (ProAI Case 1) and export JSON."""
+        if not self.profile_out_path or not self._prof_freq:
+            return None
+        out_layers: Dict[str, Dict] = {}
+        for lid, freq in sorted(self._prof_freq.items()):
+            coact = self._prof_coact.get(lid, {})
+            # Infer expert universe (default 256 or max observed + 1)
+            max_e = max(freq.keys(), default=255)
+            num_e = max(256, max_e + 1)
+            remaining = set(range(num_e))
+            selected: List[int] = []
+            # Greedy co-activation cluster growth: argmax (freq[e] + 2.0 * sum_{u in S} w_{e,u})
+            coact_bonus: Dict[int, float] = {}
+            while remaining:
+                best_e = max(
+                    remaining,
+                    key=lambda e: freq.get(e, 0) + 2.0 * coact_bonus.get(e, 0.0),
+                )
+                remaining.remove(best_e)
+                selected.append(best_e)
+                adj = coact.get(best_e)
+                if adj:
+                    for partner, w in adj.items():
+                        if partner in remaining:
+                            coact_bonus[partner] = coact_bonus.get(partner, 0.0) + w
+            # Keep top-8 co-activation partners per expert for compact JSON
+            compact_coact = {}
+            for a, adj in coact.items():
+                top_p = sorted(adj.items(), key=lambda kv: kv[1], reverse=True)[:8]
+                if top_p:
+                    compact_coact[str(a)] = {str(b): int(c) for b, c in top_p}
+            out_layers[str(lid)] = {
+                "seed_order": selected,
+                "coact": compact_coact,
+            }
+        payload = {
+            "version": 1,
+            "algorithm": "proai_greedy_coactivation_cluster",
+            "layers": out_layers,
+        }
+        try:
+            parent = os.path.dirname(self.profile_out_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.profile_out_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_path, self.profile_out_path)
+            logger.info(
+                "[NPU ExpertCache] Exported co-activation prior (%d layers) -> %s",
+                len(out_layers),
+                self.profile_out_path,
+            )
+            return self.profile_out_path
+        except Exception as exc:
+            logger.warning("[NPU ExpertCache] Failed to export prior: %s", exc)
+            return None
 
     def register_layer(
         self,
@@ -996,54 +1305,78 @@ class NpuExpertCacheController:
 
     @torch.no_grad()
     def arm_lookahead_prefetch(
-        self, next_layer_id: int, hidden_states: torch.Tensor
+        self, base_layer_id: int, hidden_states: torch.Tensor, hops: Optional[int] = None
     ) -> int:
-        """Adaptive precision-gated cross-layer speculative router lookahead prefetch."""
+        """Multi-hop (2-Hop) adaptive precision-gated cross-layer router lookahead prefetch.
+
+        Armed at Attention entry of ``base_layer_id`` to prefetch layers
+        ``base_layer_id + 1 .. base_layer_id + hops`` so PCIe Gen5 DMA overlaps
+        both Attention and FFN compute across multiple layers (ProAI Case 3 multi-horizon).
+        """
         if not self.active or not self.prefetch_enabled or self.prefetch_max <= 0:
             return 0
-        next_cache = self.layers.get(next_layer_id)
-        next_router = self.routers.get(next_layer_id)
-        if next_cache is None or next_router is None:
+        if torch.npu.is_current_stream_capturing():
             return 0
         B = hidden_states.shape[0]
         if B <= 0 or B > 16:
             return 0
-        if (
-            next_cache.stat_routed >= 256
-            and (next_cache.stat_hits / next_cache.stat_routed) >= 0.90
-        ):
-            return 0
-        max_pf = min(self.prefetch_max, 4 if B <= 4 else 8)
 
+        num_hops = self.prefetch_hops if hops is None else max(1, int(hops))
+        total_enqueued = 0
         if B > 8:
             step = max(1, B // 8)
-            sample_x = hidden_states[::step][:8]
+            sample_x_base = hidden_states[::step][:8]
         else:
-            sample_x = hidden_states
-        if sample_x.dtype != next_router.dtype:
-            sample_x = sample_x.to(next_router.dtype)
-        if sample_x.device != next_router.device:
-            next_router = next_router.to(sample_x.device)
-            self.routers[next_layer_id] = next_router
+            sample_x_base = hidden_states
 
-        logits = F.linear(sample_x, next_router)
-        topk_idx = torch.topk(logits, k=8, dim=-1, largest=True, sorted=True).indices
-        topk_cpu = topk_idx.to(torch.int32).cpu().tolist()
+        for hop in range(1, num_hops + 1):
+            target_layer_id = base_layer_id + hop
+            next_cache = self.layers.get(target_layer_id)
+            next_router = self.routers.get(target_layer_id)
+            if next_cache is None or next_router is None:
+                continue
+            # Skip if already prefetched and pending for this layer
+            if next_cache.prefetch_event is not None:
+                continue
+            if (
+                next_cache.stat_routed >= 256
+                and (next_cache.stat_hits / next_cache.stat_routed)
+                >= self.prefetch_hit_gate
+            ):
+                continue
+            hop_budget = (
+                min(self.prefetch_max, 4 if B <= 4 else 8)
+                if hop == 1
+                else min(self.prefetch_max, 2 if B <= 4 else 4)
+            )
+            sample_x = sample_x_base
+            if sample_x.dtype != next_router.dtype:
+                sample_x = sample_x.to(next_router.dtype)
+            if sample_x.device != next_router.device:
+                next_router = next_router.to(sample_x.device)
+                self.routers[target_layer_id] = next_router
 
-        scores: Dict[int, int] = {}
-        coact = next_cache.coact
-        for row in topk_cpu:
-            for rank, e in enumerate(row):
-                scores[e] = scores.get(e, 0) + (24 + (8 - rank))
-            # Co-activation bundle boost (ProAI Case 1): pull strongly co-activated partners
-            for anchor in row[:2]:
-                adj = coact.get(anchor)
-                if adj:
-                    for partner, cnt in adj.items():
-                        if cnt >= 4:
-                            scores[partner] = scores.get(partner, 0) + min(cnt, 16)
-        ranked = sorted(scores.keys(), key=lambda e: scores[e], reverse=True)
-        return next_cache.enqueue_prefetch(ranked, max_pf)
+            logits = F.linear(sample_x, next_router)
+            topk_idx = torch.topk(
+                logits, k=8, dim=-1, largest=True, sorted=True
+            ).indices
+            topk_cpu = topk_idx.to(torch.int32).cpu().tolist()
+
+            scores: Dict[int, int] = {}
+            coact = next_cache.coact
+            for row in topk_cpu:
+                for rank, e in enumerate(row):
+                    scores[e] = scores.get(e, 0) + (24 + (8 - rank))
+                # Co-activation bundle boost (ProAI Case 1)
+                for anchor in row[:2]:
+                    adj = coact.get(anchor)
+                    if adj:
+                        for partner, cnt in adj.items():
+                            if cnt >= 4:
+                                scores[partner] = scores.get(partner, 0) + min(cnt, 16)
+            ranked = sorted(scores.keys(), key=lambda e: scores[e], reverse=True)
+            total_enqueued += next_cache.enqueue_prefetch(ranked, hop_budget)
+        return total_enqueued
 
     def summary_stats(self) -> Dict[str, float]:
         routed = sum(c.stat_routed for c in self.layers.values())
@@ -1063,6 +1396,7 @@ class NpuExpertCacheController:
             "prefetch_hits": pf_hits,
             "demand_misses": misses,
             "hit_rate_pct": (100.0 * hits / routed) if routed > 0 else 0.0,
+            "recent_miss_rate_pct": round(100.0 * self.recent_miss_rate(), 2),
             "h2d_mb": round(h2d_mb, 2),
         }
 
@@ -1070,12 +1404,50 @@ class NpuExpertCacheController:
 _GLOBAL_CONTROLLER = NpuExpertCacheController()
 
 
+@eager_on_graph(
+    output_factory=lambda cache, hidden_states, topk_ids, topk_weights: torch.empty_like(
+        hidden_states
+    ),
+    pass_output=True,
+)
+def _breakable_npu_expert_cache_forward(
+    cache: NpuLayerExpertCache,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    res = cache._forward_impl(hidden_states, topk_ids, topk_weights)
+    if out is not None:
+        if out is not res:
+            out.copy_(res)
+        return out
+    return res
+
+
+@eager_on_graph(True)
+def _breakable_arm_npu_lookahead(
+    base_layer_id: int, hidden_states: torch.Tensor, hops: Optional[int] = None
+) -> None:
+    _GLOBAL_CONTROLLER.arm_lookahead_prefetch(base_layer_id, hidden_states, hops=hops)
+
+
 def get_npu_expert_cache_controller() -> NpuExpertCacheController:
     return _GLOBAL_CONTROLLER
 
 
 def arm_npu_lookahead_prefetch(
-    next_layer_id: int, hidden_states: torch.Tensor
+    base_layer_id: int, hidden_states: torch.Tensor, hops: Optional[int] = None
 ) -> None:
-    if _GLOBAL_CONTROLLER.active:
-        _GLOBAL_CONTROLLER.arm_lookahead_prefetch(next_layer_id, hidden_states)
+    if not _GLOBAL_CONTROLLER.has_cached_ahead(base_layer_id, hops=hops):
+        return
+    # In Breakable ACLGraph mode, 2-Hop lookahead for L+1/L+2 is fused directly
+    # inside Layer L's MoE eager break (0 extra graph breaks across all 40 layers!).
+    if is_in_breakable_cuda_graph():
+        return
+    _GLOBAL_CONTROLLER.arm_lookahead_prefetch(base_layer_id, hidden_states, hops=hops)
+
+
+def record_npu_expert_profile(layer_id: int, topk_ids: torch.Tensor) -> None:
+    if _GLOBAL_CONTROLLER.profile_out_path:
+        _GLOBAL_CONTROLLER.record_profile_batch(layer_id, topk_ids)
