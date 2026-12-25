@@ -48,6 +48,56 @@ _EMA_DECAY_SHORT = 0.9785720620877001
 _EMA_DECAY_LONG = 0.9999653432599562
 
 
+_ALLOCATED_EXPERT_CACHE_LAYERS = 0
+
+
+def _get_container_ram_bytes() -> int:
+    """Return effective available host RAM respecting Linux cgroup v1/v2 limits."""
+    avail = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+    cg_limit = 0
+    for path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if val and val != "max":
+                n = int(val)
+                # Ignore sentinel/unlimited cgroup v1 values (>= 1 PiB)
+                if 0 < n < (1 << 50):
+                    cg_limit = n
+                    break
+        except Exception:
+            pass
+    if cg_limit > 0 and avail > 0:
+        return min(cg_limit, avail)
+    return cg_limit or avail
+
+
+def _resolve_max_offloaded_layers(layer_expert_bytes: int, num_layers_hint: int) -> int:
+    raw = os.environ.get("SGLANG_NPU_EXPERT_CACHE_MAX_LAYERS", "auto").strip().lower()
+    if raw and raw != "auto":
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    ram_bytes = _get_container_ram_bytes()
+    if ram_bytes <= 0 or layer_expert_bytes <= 0:
+        return num_layers_hint
+    # Keep host DDR expert arena <= 45% of effective container RAM to prevent OOM
+    budget = int(ram_bytes * 0.45)
+    return max(0, min(num_layers_hint, budget // layer_expert_bytes))
+
+
 def get_npu_expert_cache_slots(
     num_experts: int,
     hidden_size: int,
@@ -61,50 +111,68 @@ def get_npu_expert_cache_slots(
     ``SGLANG_910A_EXPERT_CACHE_SLOTS``):
       - ``"0"`` / ``"off"`` / ``"full"``: disabled (all experts resident in HBM).
       - Explicit integer ``1 <= N < num_experts``: keep ``N`` hot experts/layer in
-        HBM and back all ``num_experts`` in Pinned Host DDR.
+        HBM and back all ``num_experts`` in Host DDR (auto-capped by cgroup RAM
+        via ``SGLANG_NPU_EXPERT_CACHE_MAX_LAYERS``).
       - ``"auto"`` or unset:
         * On Ascend 910A (32 GB HBM2): auto-enables when routed experts > 22 GB.
         * On Ascend 950 (96/128 GB HBM): full HBM by default unless explicitly set
           to ``"auto"`` or an integer (when ``"auto"``, targets ~38 GB expert HBM
           budget -> ~160 slots/layer on BF16 Qwen4-35B-A3B, freeing ~24 GB HBM!).
     """
+    global _ALLOCATED_EXPERT_CACHE_LAYERS
     raw = (
         os.environ.get("SGLANG_NPU_EXPERT_CACHE_SLOTS", "").strip().lower()
         or os.environ.get("SGLANG_910A_EXPERT_CACHE_SLOTS", "").strip().lower()
     )
     if raw in ("0", "off", "false", "full", "disable", "disabled"):
         return 0
+
+    expert_bytes = (3 * inter_size * hidden_size) * dtype_bytes
+    layer_expert_bytes = num_experts * expert_bytes
+    max_layers = _resolve_max_offloaded_layers(layer_expert_bytes, num_layers_hint)
+
+    slots = 0
     if raw and raw != "auto":
         try:
             n = int(raw)
             if 0 < n < num_experts:
-                return n
-            return 0
+                slots = n
         except ValueError:
             logger.warning("Invalid SGLANG_NPU_EXPERT_CACHE_SLOTS=%r; ignoring", raw)
-
-    expert_bytes = (3 * inter_size * hidden_size) * dtype_bytes
-    total_expert_gb = (num_layers_hint * num_experts * expert_bytes) / (1024**3)
-
-    if is_npu_arch10():
-        if raw != "auto" and total_expert_gb <= 22.0:
             return 0
-        default_budget = "17.5"
     else:
-        # On 950PR/950DT/910C, only activate when explicitly requested (int or "auto")
-        if raw != "auto":
-            return 0
-        default_budget = "38.0"
-
-    target_hbm_gb = float(
-        os.environ.get(
-            "SGLANG_NPU_EXPERT_HBM_BUDGET_GB",
-            os.environ.get("SGLANG_910A_EXPERT_HBM_BUDGET_GB", default_budget),
+        total_expert_gb = (num_layers_hint * layer_expert_bytes) / (1024**3)
+        if is_npu_arch10():
+            if raw != "auto" and total_expert_gb <= 22.0:
+                return 0
+            default_budget = "17.5"
+        else:
+            if raw != "auto":
+                return 0
+            default_budget = "38.0"
+        target_hbm_gb = float(
+            os.environ.get(
+                "SGLANG_NPU_EXPERT_HBM_BUDGET_GB",
+                os.environ.get("SGLANG_910A_EXPERT_HBM_BUDGET_GB", default_budget),
+            )
         )
-    )
-    per_layer_budget = (target_hbm_gb * (1024**3)) / max(num_layers_hint, 1)
-    slots = int(per_layer_budget // max(expert_bytes, 1))
-    slots = max(32, min(num_experts - 1, (slots // 8) * 8))
+        per_layer_budget = (target_hbm_gb * (1024**3)) / max(num_layers_hint, 1)
+        slots = int(per_layer_budget // max(expert_bytes, 1))
+        slots = max(32, min(num_experts - 1, (slots // 8) * 8))
+
+    if slots <= 0:
+        return 0
+    if _ALLOCATED_EXPERT_CACHE_LAYERS >= max_layers:
+        return 0
+    _ALLOCATED_EXPERT_CACHE_LAYERS += 1
+    if _ALLOCATED_EXPERT_CACHE_LAYERS == max_layers and max_layers < num_layers_hint:
+        logger.info(
+            "[NPU ExpertCache] Capped DDR-offloaded layers at %d/%d to stay within "
+            "effective container RAM budget (%.1f GiB)",
+            max_layers,
+            num_layers_hint,
+            _get_container_ram_bytes() / (1024**3),
+        )
     return slots
 
 
@@ -134,28 +202,21 @@ def _telemetry_enabled() -> bool:
     )
 
 
-def _pin_all_experts_enabled() -> bool:
+def should_pin_npu_expert_weights() -> bool:
+    """Whether full host expert weights should be pinned (False uses ~96MB pinned stage)."""
     raw = os.environ.get("SGLANG_NPU_EXPERT_PIN_ALL", "auto").strip().lower()
     if raw in ("1", "true", "on", "yes"):
         return True
     if raw in ("0", "false", "off", "no"):
         return False
-    # Auto: pin full 62 GB host arena only when ample RAM (>= 160 GiB) is available
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    avail_kb = int(line.split()[1])
-                    return avail_kb >= 160 * 1024 * 1024
-    except Exception:
-        pass
-    return False
+    # Auto: pin full host arena only when effective container RAM >= 160 GiB
+    return _get_container_ram_bytes() >= 160 * (1024**3)
 
 
 def _try_pin_cpu_tensor(t: torch.Tensor) -> torch.Tensor:
     if t.device.type != "cpu":
         t = t.cpu()
-    if t.is_pinned() or not _pin_all_experts_enabled():
+    if t.is_pinned() or not should_pin_npu_expert_weights():
         return t
     try:
         return t.pin_memory()
@@ -212,12 +273,15 @@ class NpuLayerExpertCache:
         self.slot_of_expert: List[int] = [-1] * self.num_experts
         self.expert_of_slot: List[int] = [-1] * self.hbm_slots
 
-        # Dual-EMA + TinyLFU + LRU state
+        # Dual-EMA + TinyLFU + LRU + Co-Activation affinity state
         self.tick: int = 0
         self.last_used: List[int] = [0] * self.num_experts
         self.freq: List[int] = [0] * self.num_experts
         self.ema_short: List[float] = [0.0] * self.num_experts
         self.ema_long: List[float] = [0.0] * self.num_experts
+        # Online co-activation graph (inspired by ProAI co-activation placement):
+        # maps expert -> {partner_expert: co-occurrence count} for bundle prefetch.
+        self.coact: Dict[int, Dict[int, int]] = {}
 
         # Speculative prefetch state
         self.pred_keep_set: set[int] = set()
@@ -243,23 +307,53 @@ class NpuLayerExpertCache:
             self.expert_of_slot[e] = e
             self.last_used[e] = 1
 
-    def _touch_demand(self, experts: List[int]) -> None:
+    def _touch_demand(
+        self,
+        experts: List[int],
+        *,
+        is_decode: bool = True,
+        token_groups: Optional[List[List[int]]] = None,
+    ) -> None:
+        """Cost-aware Dual-EMA + TinyLFU demand update (0-1 Knapsack p_j * c_j).
+
+        Decode-phase accesses carry higher latency-stall weight (c_decode=2.0 vs
+        c_prefill=0.5) so decode-hot experts are protected over prefill-only hits.
+        """
         self.tick += 1
         t = self.tick
         if (t & 63) == 0:
             freq = self.freq
             for i in range(self.num_experts):
                 freq[i] >>= 1
+        f_inc = 2 if is_decode else 1
+        ema_w = 2.0 if is_decode else 0.5
         for e in experts:
             self.last_used[e] = t
             if self.freq[e] < 65000:
-                self.freq[e] += 1
-            self.ema_short[e] = self.ema_short[e] * _EMA_DECAY_SHORT + (
+                self.freq[e] += f_inc
+            self.ema_short[e] = self.ema_short[e] * _EMA_DECAY_SHORT + ema_w * (
                 1.0 - _EMA_DECAY_SHORT
             )
-            self.ema_long[e] = self.ema_long[e] * _EMA_DECAY_LONG + (
+            self.ema_long[e] = self.ema_long[e] * _EMA_DECAY_LONG + ema_w * (
                 1.0 - _EMA_DECAY_LONG
             )
+        if token_groups and is_decode:
+            coact = self.coact
+            for grp in token_groups[:4]:
+                # Track top-2 anchor experts' co-activated partners in the same token
+                for a in grp[:2]:
+                    adj = coact.get(a)
+                    if adj is None:
+                        adj = {}
+                        coact[a] = adj
+                    for b in grp:
+                        if b != a:
+                            adj[b] = adj.get(b, 0) + 1
+                    if len(adj) > 12:
+                        top_items = sorted(
+                            adj.items(), key=lambda kv: kv[1], reverse=True
+                        )[:8]
+                        coact[a] = dict(top_items)
 
     def _pick_victim_slot(
         self, protected: set[int], strict_pred_protect: bool = True
@@ -636,7 +730,15 @@ class NpuLayerExpertCache:
 
         # Fast path: 100% HBM cache hit! Zero PCIe DMA, zero scatter overhead!
         if not miss_pair_idx:
-            self._touch_demand(list(unique_hits))
+            is_dec = B <= 16
+            tok_grps = (
+                [flat_ids_cpu[i * K : (i + 1) * K] for i in range(min(B, 4))]
+                if is_dec
+                else None
+            )
+            self._touch_demand(
+                list(unique_hits), is_decode=is_dec, token_groups=tok_grps
+            )
             hit_slots_t = torch.tensor(
                 hit_slots, dtype=torch.int32, device=self.device
             )
@@ -714,7 +816,17 @@ class NpuLayerExpertCache:
             y_miss = self._run_subset(x_miss, m_slot_t, self.hbm_w13, self.hbm_w2)
             out_flat.index_copy_(0, m_pidx_t, y_miss)
 
-            self._touch_demand(list(unique_hits) + unique_misses_order)
+            is_dec = B <= 16
+            tok_grps = (
+                [flat_ids_cpu[i * K : (i + 1) * K] for i in range(min(B, 4))]
+                if is_dec
+                else None
+            )
+            self._touch_demand(
+                list(unique_hits) + unique_misses_order,
+                is_decode=is_dec,
+                token_groups=tok_grps,
+            )
             return self._combine_outputs(out_flat.view(B, K, H), topk_weights)
 
         # --- LARGE PREFILL PATH: PARITY-INDEXED 2-SLOT SCRATCH BANK (LES 2.0) ---
@@ -790,7 +902,7 @@ class NpuLayerExpertCache:
         )
         promote_budget = min(24, self.hbm_slots // 4)
         self.enqueue_prefetch(ranked_cold, promote_budget)
-        self._touch_demand(list(unique_hits) + last_tok_exps)
+        self._touch_demand(list(unique_hits) + last_tok_exps, is_decode=False)
 
         return self._combine_outputs(out_flat.view(B, K, H), topk_weights)
 
@@ -919,9 +1031,17 @@ class NpuExpertCacheController:
         topk_cpu = topk_idx.to(torch.int32).cpu().tolist()
 
         scores: Dict[int, int] = {}
+        coact = next_cache.coact
         for row in topk_cpu:
             for rank, e in enumerate(row):
                 scores[e] = scores.get(e, 0) + (24 + (8 - rank))
+            # Co-activation bundle boost (ProAI Case 1): pull strongly co-activated partners
+            for anchor in row[:2]:
+                adj = coact.get(anchor)
+                if adj:
+                    for partner, cnt in adj.items():
+                        if cnt >= 4:
+                            scores[partner] = scores.get(partner, 0) + min(cnt, 16)
         ranked = sorted(scores.keys(), key=lambda e: scores[e], reverse=True)
         return next_cache.enqueue_prefetch(ranked, max_pf)
 
