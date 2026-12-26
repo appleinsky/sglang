@@ -1979,6 +1979,11 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._ge_super_ffn_armed = False
+        self._ge_super_ffn_pending = None
+        self._ge_super_ffn_out = None
+        self._ge_next_layer = None
+        self._ge_precomputed_attn_res = None
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -2067,6 +2072,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _attn_mix(self, residual: torch.Tensor):
         """The attention stage's read. A PLE layer's embedding is this layer's
         own contribution to the streams and joins them before the read."""
+        pre_attn = self._ge_precomputed_attn_res
+        if pre_attn is not None:
+            self._ge_precomputed_attn_res = None
+            res_new, attn_res_norm = pre_attn
+            return res_new, (res_new, attn_res_norm, None)
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
         normalized_input = (
@@ -2079,6 +2089,9 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _attn_combine(self, hidden_states, residuals):
+        if self._ge_super_ffn_armed:
+            self._ge_super_ffn_pending = (hidden_states, residuals)
+            return residuals[0]
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
@@ -2089,6 +2102,28 @@ class Qwen4ExpLayerExtensionMixin:
         return hidden_states
 
     def _ffn_mix(self, residual):
+        pending = self._ge_super_ffn_pending
+        if pending is not None:
+            self._ge_super_ffn_pending = None
+            attn_out, attn_residuals = pending
+            from sglang.srt.hardware_backend.npu.arch10_graph import run_super_ffn_ge
+
+            ge_res = run_super_ffn_ge(self, attn_out, attn_residuals)
+            if ge_res is not None:
+                ffn_out, res_new, ffn_res_norm = ge_res
+                self._ge_super_ffn_out = ffn_out
+                if self._hc_norms is not None:
+                    self._hc_norms.ffn_input = ffn_res_norm
+                return ffn_out, (res_new, ffn_res_norm, None)
+            residual = (
+                self.attn_hyper_connection.combine_and_normalize(
+                    attn_out, attn_residuals, self.mlp_hyper_connection.hc_norm
+                )[0]
+                if self._hc_norms is not None
+                else self.attn_hyper_connection.combine(attn_out, attn_residuals)
+            )
+            if self._hc_norms is not None:
+                self._hc_norms.ffn_input = None
         normalized_input = (
             self._hc_norms.ffn_input if self._hc_norms is not None else None
         )
@@ -2097,6 +2132,33 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
+        nxt = self._ge_next_layer
+        if nxt is not None and self._hc_norms is not None:
+            self._ge_next_layer = None
+            if hasattr(nxt, "linear_attn"):
+                from sglang.srt.hardware_backend.npu.arch10_graph import (
+                    run_super_gdn_qkv_ge,
+                )
+
+                ge_qkv = run_super_gdn_qkv_ge(self, nxt, hidden_states, residuals)
+                if ge_qkv is not None:
+                    qkvz, ba, res_new, attn_res_norm = ge_qkv
+                    nxt.linear_attn._ge_precomputed_qkvz_ba = (qkvz, ba)
+                    nxt._ge_precomputed_attn_res = (res_new, attn_res_norm)
+                    self._hc_norms.output = attn_res_norm
+                    return res_new
+            elif hasattr(nxt, "qkv_proj"):
+                from sglang.srt.hardware_backend.npu.arch10_graph import (
+                    run_super_fa_qkv_ge,
+                )
+
+                ge_qkv = run_super_fa_qkv_ge(self, nxt, hidden_states, residuals)
+                if ge_qkv is not None:
+                    qkv, res_new, attn_res_norm = ge_qkv
+                    nxt._ge_precomputed_qkv = qkv
+                    nxt._ge_precomputed_attn_res = (res_new, attn_res_norm)
+                    self._hc_norms.output = attn_res_norm
+                    return res_new
         if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.output = (
@@ -2148,7 +2210,32 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        ge_arm = False
+        if (
+            _is_npu
+            and is_npu_arch10()
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_decode()
+            and not get_forward().sp_active
+        ):
+            from sglang.srt.hardware_backend.npu.arch10_graph import (
+                can_run_super_ffn_ge,
+            )
+
+            ge_arm = can_run_super_ffn_ge(self, hidden_states)
+        self._ge_super_ffn_armed = ge_arm
+        self._ge_super_ffn_pending = None
+        self._ge_super_ffn_out = None
+        try:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        finally:
+            self._ge_super_ffn_armed = False
+            self._ge_super_ffn_pending = None
+        if self._ge_super_ffn_out is not None:
+            ge_ffn_out = self._ge_super_ffn_out
+            self._ge_super_ffn_out = None
+            with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+                return ffn_exit.finish(ge_ffn_out)
         if _is_npu and is_npu_arch10():
             from sglang.srt.hardware_backend.npu.arch10_expert_cache import (
                 arm_910a_lookahead_prefetch,
@@ -2642,6 +2729,18 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_norm = next_layer.attn_hyper_connection.hc_norm
             elif self.pp_group.is_last_rank:
                 next_norm = self.hyper_connection_mixer.hc_norm
+            if (
+                _is_npu
+                and is_npu_arch10()
+                and i + 1 < self.end_layer
+                and self.layers[i + 1].ple is None
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_decode()
+                and not get_forward().sp_active
+            ):
+                layer._ge_next_layer = self.layers[i + 1]
+            else:
+                layer._ge_next_layer = None
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
                 layer.hc_norms(normalized_input, next_norm) as norms,
@@ -2658,6 +2757,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     ),
                 )
 
+            layer._ge_next_layer = None
             normalized_input = norms.output
 
         if breakable_ple:

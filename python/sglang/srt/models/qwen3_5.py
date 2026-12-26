@@ -883,6 +883,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
+        pre_qkvz_ba = getattr(self, "_ge_precomputed_qkvz_ba", None)
+        if pre_qkvz_ba is not None:
+            self._ge_precomputed_qkvz_ba = None
+            return pre_qkvz_ba
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
@@ -1713,11 +1717,16 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         return q, k, v, gate
 
     def forward_prepare_native(self, positions, hidden_states):
-        if _use_aiter and isinstance(hidden_states, tuple):
-            hidden_states = _select_fused_ar_input_for_linear(
-                hidden_states, self.qkv_proj
-            )
-        qkv, _ = self.qkv_proj(hidden_states)
+        pre_qkv = getattr(self, "_ge_precomputed_qkv", None)
+        if pre_qkv is not None:
+            self._ge_precomputed_qkv = None
+            qkv = pre_qkv
+        else:
+            if _use_aiter and isinstance(hidden_states, tuple):
+                hidden_states = _select_fused_ar_input_for_linear(
+                    hidden_states, self.qkv_proj
+                )
+            qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
